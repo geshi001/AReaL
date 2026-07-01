@@ -106,6 +106,7 @@ class SessionData:
         processor_cache: ProcessorCallCache | None = None,
         processor_cache_group_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        prefix_matcher=None,
         start_request: StartSessionRequest | None = None,
         pd_session_index: int | None = None,
     ):
@@ -121,7 +122,10 @@ class SessionData:
         self._task: InteractionCache | None = None
         self._export_started = False
         self._invalid_score = False
-        self._completions = InteractionCache()
+        self._completions = InteractionCache(
+            session_id=session_id,
+            prefix_matcher=prefix_matcher,
+        )
         self._completed_event = threading.Event()
         self._start_time = time.time()
         self._last_access_time = time.time()
