@@ -22,6 +22,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
+from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from openai.types.chat.completion_create_params import (
     CompletionCreateParamsNonStreaming,
     CompletionCreateParamsStreaming,
@@ -37,6 +39,7 @@ from areal.experimental.openai.chat_template_patches import (
 from areal.experimental.openai.client import (
     ArealOpenAI,
     ContextLengthExceededError,
+    PromptContextOverflowError,
     TokenizerPool,
 )
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -947,7 +950,7 @@ async def _call_client_create(
     except asyncio.CancelledError:
         request_lease.close()
         raise
-    except ContextLengthExceededError:
+    except (PromptContextOverflowError, ContextLengthExceededError):
         request_lease.close()
         raise
     except ValueError as e:
@@ -1046,6 +1049,10 @@ async def _deferred_openai_sse_stream(
             chunk = chunk.model_copy(update={"model": model})
             yield f"data: {chunk.model_dump_json()}\n\n"
         yield "data: [DONE]\n\n"
+    except PromptContextOverflowError:
+        session.record_generation(finish_reason="length", has_tool_calls=False)
+        async for event in _length_finish_sse(model, completion_id=stream_id):
+            yield event
     except ContextLengthExceededError as exc:
         yield f"data: {json.dumps(_context_length_error_body(exc))}\n\n"
     except Exception:
@@ -1057,6 +1064,27 @@ async def _deferred_openai_sse_stream(
         (stream,) = await asyncio.gather(create_task, return_exceptions=True)
         if not isinstance(stream, BaseException):
             await stream.aclose()
+
+
+async def _length_finish_sse(
+    model: str, completion_id: str | None = None
+) -> AsyncGenerator[str, None]:
+    """Return a valid empty assistant turn that terminates with length."""
+    chunk = ChatCompletionChunk(
+        id=completion_id or f"chatcmpl-length-{secrets.token_hex(12)}",
+        choices=[
+            ChunkChoice(
+                delta=ChoiceDelta(role="assistant", content=""),
+                index=0,
+                finish_reason="length",
+            )
+        ],
+        created=int(time.time()),
+        model=model,
+        object="chat.completion.chunk",
+    )
+    yield f"data: {chunk.model_dump_json()}\n\n"
+    yield "data: [DONE]\n\n"
 
 
 @app.post(
@@ -1151,6 +1179,17 @@ async def chat_completions(
         except Exception as e:
             if openai_stream is not None and hasattr(openai_stream, "aclose"):
                 await openai_stream.aclose()
+            if isinstance(e, PromptContextOverflowError):
+                logger.warning(
+                    "Prompt context exhausted; returning finish_reason=length: %s",
+                    e,
+                )
+                session_data.record_generation(
+                    finish_reason="length", has_tool_calls=False
+                )
+                return _openai_streaming_response(
+                    _length_finish_sse(str(request.get("model") or "default"))
+                )
             logger.error(f"Error setting up streaming response: {e}")
             raise HTTPException(status_code=500, detail=f"Streaming setup failed: {e}")
 
