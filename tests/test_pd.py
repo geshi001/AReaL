@@ -840,6 +840,7 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
     )
     assert received == [expected, expected]
     assert metadata == {"custom": "value"}
+    assert session.watchdog_status()["active_requests"] == 0
 
 
 @pytest.mark.asyncio

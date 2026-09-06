@@ -99,6 +99,19 @@ async def _fake_create(
                 model="test",
                 object="chat.completion.chunk",
             )
+            yield ChatCompletionChunk(
+                id="chatcmpl-test",
+                choices=[
+                    ChunkChoice(
+                        delta=ChoiceDelta(),
+                        index=0,
+                        finish_reason="stop",
+                    )
+                ],
+                created=0,
+                model="test",
+                object="chat.completion.chunk",
+            )
 
         return _gen()
 
@@ -182,6 +195,12 @@ class TestChatCompletionsEndpoint:
             chunk = json.loads(events[0].removeprefix("data: "))
             assert chunk["object"] == "chat.completion.chunk"
             assert chunk["choices"][0]["delta"]["content"] == "hello"
+            status = await client.post(
+                "/rl/session_status",
+                headers=_session_headers(api_key),
+                json={},
+            )
+            assert status.json()["terminal_seconds"] is not None
 
     @pytest.mark.asyncio
     async def test_non_streaming_returns_json(self, monkeypatch, _mock_openai_client):
@@ -210,6 +229,12 @@ class TestChatCompletionsEndpoint:
             data = resp.json()
             assert data["object"] == "chat.completion"
             assert data["choices"][0]["message"]["content"] == "hello"
+            status = await client.post(
+                "/rl/session_status",
+                headers=_session_headers(api_key),
+                json={},
+            )
+            assert status.json()["terminal_seconds"] is not None
 
     @pytest.mark.asyncio
     async def test_streaming_context_overflow_returns_length_finish(self, monkeypatch):
@@ -248,3 +273,10 @@ class TestChatCompletionsEndpoint:
             assert chunk["choices"][0]["delta"]["role"] == "assistant"
             assert chunk["choices"][0]["delta"]["content"] == ""
             assert chunk["choices"][0]["finish_reason"] == "length"
+
+            status = await client.post(
+                "/rl/session_status",
+                headers=_session_headers(api_key),
+                json={},
+            )
+            assert status.json()["terminal_seconds"] is not None
