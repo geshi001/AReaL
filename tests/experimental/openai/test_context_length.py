@@ -248,6 +248,29 @@ async def test_paused_chat_reports_context_error_in_stream(paused_chat, proxy):
 
 
 @pytest.mark.asyncio
+async def test_paused_concat_chat_context_overflow_returns_length(paused_chat, proxy):
+    """Resumed concat streams retain their public ID and a terminal length chunk."""
+    events, public_id, resume = paused_chat
+    client, engine, session = proxy
+    client.chat.completions.chat_template_type = "concat"
+    client.chat.completions.engine_max_tokens = 2
+    resume()
+    data = [
+        event.removeprefix("data: ").strip()
+        async for event in events
+        if event.startswith("data: ")
+    ]
+    assert data[-1] == "[DONE]"
+    chunk = json.loads(data[0])
+    assert chunk["id"] == public_id
+    assert chunk["choices"][0]["finish_reason"] == "length"
+    assert engine.requests == []
+    assert not session.completions
+    assert session.watchdog_status()["active_requests"] == 0
+    assert session.watchdog_status()["terminal_seconds"] is not None
+
+
+@pytest.mark.asyncio
 async def test_paused_chat_does_not_generate_for_reused_session(
     paused_chat, proxy, monkeypatch
 ):
