@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import inspect
 import socket
 import subprocess
 import sys
@@ -158,6 +159,40 @@ _transport = httpx.ASGITransport(app=srv.app)
 
 def _client():
     return httpx.AsyncClient(transport=_transport, base_url="http://testserver")
+
+
+def _create_fn_with_token_aliases() -> AsyncMock:
+    async def create(
+        *,
+        messages=None,
+        input=None,
+        max_tokens=None,
+        max_completion_tokens=None,
+        max_output_tokens=None,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        areal_cache=None,
+    ): ...
+
+    create_fn = AsyncMock(return_value="ok")
+    create_fn.__signature__ = inspect.signature(create)
+    return create_fn
+
+
+def test_anthropic_translation_defers_message_preprocessing(monkeypatch):
+    adapter = MagicMock()
+    adapter.translate_completion_input_params.return_value = {
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+    }
+    preprocessor = MagicMock()
+    monkeypatch.setattr(srv, "_get_anthropic_adapter", lambda: adapter)
+    monkeypatch.setattr(srv, "_message_preprocessors", [preprocessor])
+
+    translated = srv._translate_anthropic_to_openai_request({"messages": []})
+
+    assert translated["messages"] == [{"role": "user", "content": "hello"}]
+    preprocessor.assert_not_called()
 
 
 def _admin_headers():
@@ -580,6 +615,57 @@ class TestStartSessionApiKey:
                 json={"task_id": "t", "api_key": "busy-key"},
             )
         assert resp.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_call_client_create_applies_message_preprocessors_once(monkeypatch):
+    session_id = "preprocessor-session"
+    monkeypatch.setattr(srv, "_openai_client", object())
+    srv._session_cache[session_id] = SessionData(session_id=session_id)
+
+    preprocessor = MagicMock(
+        side_effect=lambda messages: [
+            {**message, "content": f"normalized: {message['content']}"}
+            for message in messages
+        ]
+    )
+    monkeypatch.setattr(srv, "_message_preprocessors", [preprocessor])
+    create_fn = _create_fn_with_token_aliases()
+
+    result = await srv._call_client_create(
+        create_fn=create_fn,
+        request={"messages": [{"role": "system", "content": "original"}]},
+        session_id=session_id,
+    )
+
+    assert result == "ok"
+    preprocessor.assert_called_once_with([{"role": "system", "content": "original"}])
+    assert create_fn.await_args.kwargs["messages"] == [
+        {"role": "system", "content": "normalized: original"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_client_create_preprocesses_message_iterators(monkeypatch):
+    """Materialize FastAPI/Pydantic message iterators before preprocessing."""
+    session_id = "preprocessor-iterator-session"
+    monkeypatch.setattr(srv, "_openai_client", object())
+    srv._session_cache[session_id] = SessionData(session_id=session_id)
+
+    preprocessor = MagicMock(return_value=[])
+    monkeypatch.setattr(srv, "_message_preprocessors", [preprocessor])
+    create_fn = _create_fn_with_token_aliases()
+    messages = iter([{"role": "system", "content": "volatile"}])
+
+    result = await srv._call_client_create(
+        create_fn=create_fn,
+        request={"messages": messages},
+        session_id=session_id,
+    )
+
+    assert result == "ok"
+    preprocessor.assert_called_once_with([{"role": "system", "content": "volatile"}])
+    assert create_fn.await_args.kwargs["messages"] == []
 
 
 @pytest.mark.asyncio
