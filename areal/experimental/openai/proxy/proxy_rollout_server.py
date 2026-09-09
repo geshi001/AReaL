@@ -891,6 +891,13 @@ async def _call_client_create(
             f"{dropped_args_str}"
         )
 
+    messages = kwargs.get("messages")
+    if messages is not None:
+        messages = list(messages)
+        for preprocessor in _message_preprocessors:
+            messages = preprocessor(messages)
+        kwargs["messages"] = messages
+
     if "temperature" not in kwargs:
         kwargs["temperature"] = 1.0
         _warn_once("temperature not set in request, defaulting to 1.0")
@@ -1209,8 +1216,6 @@ def _translate_anthropic_to_openai_request(anthropic_request: dict[str, Any]) ->
 
     if "messages" in openai_request:
         _flatten_content_lists(openai_request["messages"])
-        for preprocessor in _message_preprocessors:
-            openai_request["messages"] = preprocessor(openai_request["messages"])
 
     return openai_request
 
