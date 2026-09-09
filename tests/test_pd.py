@@ -849,6 +849,7 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
     monkeypatch.setattr(server, "_openai_client", object())
     monkeypatch.setattr(server, "_session_cache", {"session": session})
     monkeypatch.setattr(server, "_generation_params", {"max_completion_tokens": 8})
+    monkeypatch.setattr(server, "_message_preprocessors", [])
     received = []
 
     async def create(*, messages, metadata, max_completion_tokens, areal_cache):
