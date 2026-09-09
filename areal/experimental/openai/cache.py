@@ -213,7 +213,6 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                     parent_id=parent.interaction_id,
                     child_key=key,
                 )
-
                 is_similar, diff_a, diff_b = _is_similar_on_last_message(
                     parent_data, child_msgs
                 )
