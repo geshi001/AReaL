@@ -19,6 +19,8 @@ logger = logging.getLogger("OpenAICache")
 _MISMATCH_DUMP_DIR_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_DIR"
 _MISMATCH_DUMP_LIMIT_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT"
 _DEFAULT_MISMATCH_DUMP_LIMIT = 20
+
+
 @runtime_checkable
 class PrefixMatcher(Protocol):
     """Protocol for custom message prefix matching functions."""
@@ -211,6 +213,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                     parent_id=parent.interaction_id,
                     child_key=key,
                 )
+
                 is_similar, diff_a, diff_b = _is_similar_on_last_message(
                     parent_data, child_msgs
                 )
