@@ -129,6 +129,7 @@ class SWEAgentWorkflow:
             ``cc_agent_config``, ``codex_agent_config``,
             ``opencode_agent_config``, ``sandbox_backend``, ``agent_root`` /
             ``swe_agent_root``,
+            ``sandbox_id_prefix``,
             ``llm_model``, ``opencode_provider``, ``opencode_config``,
             ``codex_provider``,
             and ``timeout``.
@@ -190,6 +191,7 @@ class SWEAgentWorkflow:
             econfig.get("opencode_provider") or os.getenv("OPENCODE_PROVIDER") or None
         )
         opencode_config = dict(econfig.get("opencode_config") or {})
+        sandbox_id_prefix = str(econfig.get("sandbox_id_prefix") or "sandbox").strip()
         codex_provider = (
             econfig.get("codex_provider") or os.getenv("CODEX_PROVIDER") or None
         )
@@ -243,6 +245,7 @@ class SWEAgentWorkflow:
             sandbox_backend=sandbox_backend,
             max_tokens=max_tokens,
             max_completion_tokens=max_completion_tokens,
+            sandbox_id_prefix=sandbox_id_prefix,
             harness_timeout=harness_timeout,
             eval_timeout=eval_timeout,
             session_idle_timeout=session_idle_timeout,
@@ -279,6 +282,7 @@ class SWEAgentWorkflow:
         opencode_provider: str | None,
         codex_provider: str | None,
         sandbox_backend: str,
+        sandbox_id_prefix: str,
         opencode_config: dict[str, Any] | None = None,
         max_tokens: int | None = None,
         max_completion_tokens: int | None = None,
@@ -322,6 +326,7 @@ class SWEAgentWorkflow:
                 override_session_poll_interval=session_poll_interval,
                 override_terminal_exit_grace=terminal_exit_grace,
                 sandbox_backend=sandbox_backend,
+                override_sandbox_id_prefix=sandbox_id_prefix,
             )
         except Exception as e:
             import traceback
