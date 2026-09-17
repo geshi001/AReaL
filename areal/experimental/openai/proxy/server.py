@@ -129,6 +129,7 @@ class SessionData:
         pd_session_index: int | None = None,
     ):
         self.session_id = session_id
+        self._started_at_ns = time.time_ns()
         self.start_request = start_request
         self.start_request_id = start_request.request_id if start_request else None
         self.pd_session_index = pd_session_index
@@ -143,6 +144,7 @@ class SessionData:
         self._completions = InteractionCache(
             session_id=session_id,
             prefix_matcher=prefix_matcher,
+            session_started_at_ns=self._started_at_ns,
         )
         self._completed_event = threading.Event()
         self._start_time = time.monotonic()
@@ -229,9 +231,12 @@ class SessionData:
         with self._lock:
             if self._completed:
                 return
-            self._freeze_task()
+            task = self._freeze_task()
             self._completed = True
             self._end_time = time.monotonic()
+            task.session_finished_at_ns = self._completions.session_finished_at_ns = (
+                time.time_ns()
+            )
             self._completed_event.set()
 
     def _freeze_task(self) -> InteractionCache:
