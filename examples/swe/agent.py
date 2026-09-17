@@ -115,8 +115,9 @@ class SWEAgentWorkflow:
     """AReaL-SWEAgent workflow for AReaL proxy mode.
 
     This workflow runs an AReaL-SWEAgent agent type (``swe``, ``cc``,
-    ``codex``, or ``opencode``) on normalized R2E-Gym, Scale-SWE, or SWE-bench
-    records in sandboxed environments. The agent's LLM calls are routed through
+    ``codex``, or ``opencode``) on normalized R2E-Gym, Scale-SWE, SWE-bench,
+    SWE-rebench-V2, or Multi-SWE-bench records in sandboxed environments. The
+    agent's LLM calls are routed through
     AReaL's proxy server for on-policy RL training.
 
     The workflow delegates to AReaL-SWEAgent's ``run_agent_with_reward``, passing
