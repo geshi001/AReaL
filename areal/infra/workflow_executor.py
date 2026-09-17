@@ -40,6 +40,14 @@ from areal.infra.utils.concurrent import get_executor
 from areal.utils.data import cycle_dataloader
 from areal.utils.vision_canary import is_exact_token_refusal
 from areal.utils.perf_tracer import trace_perf, trace_session_event
+from areal.utils.training_manifest import (
+    ROLLOUT_PROVENANCE_KEY,
+    build_rollout_provenance,
+    build_task_training_manifest_records,
+    decode_rollout_provenance,
+    encode_rollout_provenance,
+    get_trajectory_dump_version,
+)
 from logging import Logger
 
 if TYPE_CHECKING:
@@ -1084,6 +1092,14 @@ class WorkflowExecutor:
                         "prompt": split["prompt_text"],
                         "completion": split["completion_text"],
                     }
+                    provenance = traj.get(ROLLOUT_PROVENANCE_KEY)
+                    if provenance is not None:
+                        provenance = decode_rollout_provenance(provenance)
+                        record["data_id"] = provenance.get("data_id")
+                        record["dataset_id"] = provenance.get("dataset_id")
+                        record["data_source"] = provenance.get("data_source")
+                        record["instance_id"] = provenance.get("instance_id")
+                        record["dynamic_filter"] = provenance.get("dynamic_filter")
                     if split["segments"] is not None:
                         record["segments"] = split["segments"]
 
@@ -1278,6 +1294,22 @@ class WorkflowExecutor:
                     should_accept_traj = bool(should_accept)
                     if not should_accept_traj and should_accept_fn is not None:
                         reason = "rejected"
+
+                if traj is not None and self.config.dump_to_file:
+                    dump_version = get_trajectory_dump_version(
+                        traj, self.inference_engine.get_version()
+                    )
+                    provenance = build_rollout_provenance(
+                        task_id=task_id,
+                        data=pending_task.data,
+                        dump_version=dump_version,
+                        should_accept_fn=should_accept_fn,
+                        accepted=should_accept_traj,
+                    )
+                    provenance["training_records"] = (
+                        build_task_training_manifest_records(traj, provenance)
+                    )
+                    traj[ROLLOUT_PROVENANCE_KEY] = encode_rollout_provenance(provenance)
 
                 # Dump trajectory to file
                 if self.config.dump_to_file:

@@ -72,6 +72,10 @@ from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
 from areal.utils.saver import Saver
 from areal.utils.stats_logger import StatsLogger
+from areal.utils.training_manifest import (
+    pop_training_manifest_records,
+    write_training_manifest,
+)
 
 if TYPE_CHECKING:
     from datasets import Dataset
@@ -855,6 +859,7 @@ class PPOTrainer:
                     },
                 ),
             ):
+                training_from_version = self.actor.get_version()
                 rollout_batch = self.actor.prepare_batch(
                     self.train_dataloader,
                     workflow=workflow,
@@ -863,6 +868,7 @@ class PPOTrainer:
                     group_size=config.gconfig.n_samples,
                     dynamic_bs=self.config.dynamic_bs,
                 )
+            training_manifest = self._collect_training_manifest_records(rollout_batch)
             if self._should_offload_rollout:
                 self._offload_rollout()
 
@@ -1063,6 +1069,13 @@ class PPOTrainer:
                     if self.eval_rollout is not None:
                         self.eval_rollout.set_version(new_version)
 
+            self._write_training_manifest(
+                training_manifest,
+                global_step=global_step,
+                from_version=training_from_version,
+                to_version=new_version,
+            )
+
             with (
                 stats_tracker.record_timing("eval"),
                 perf_tracer.trace_scope(
@@ -1150,6 +1163,67 @@ class PPOTrainer:
             self.rollout.resume()
 
             self._save_perf_tracer(step=global_step)
+
+    def _collect_training_manifest_records(
+        self, rollout_batch: list[dict[str, Any]]
+    ) -> list[dict[str, Any]] | None:
+        """Collect consumed rollout provenance once across data-parallel shards."""
+        local_records = pop_training_manifest_records(rollout_batch)
+        if not self.config.rollout.dump_to_file:
+            return None
+        if is_single_controller() or not dist.is_initialized():
+            return local_records
+        if not self.actor.is_data_parallel_head():
+            return None
+
+        gathered: list[list[dict[str, Any]] | None] = [
+            None for _ in range(self.actor.data_parallel_world_size)
+        ]
+        dist.all_gather_object(
+            gathered,
+            local_records,
+            group=self.actor.data_parallel_group,
+        )
+        if self.actor.data_parallel_rank != 0:
+            return None
+        return [record for shard in gathered if shard for record in shard]
+
+    def _write_training_manifest(
+        self,
+        records: list[dict[str, Any]] | None,
+        *,
+        global_step: int,
+        from_version: int,
+        to_version: int,
+    ) -> None:
+        """Persist the exact batch after its weight transition is committed."""
+        if records is None:
+            return
+        manifest_dir = os.path.join(
+            StatsLogger.get_log_path(self.config.stats_logger),
+            "training_manifest",
+        )
+        try:
+            output_path = write_training_manifest(
+                manifest_dir=manifest_dir,
+                global_step=global_step,
+                from_version=from_version,
+                to_version=to_version,
+                records=records,
+                dynamic_bs=self.config.dynamic_bs,
+            )
+            logger.info(
+                "Wrote training manifest for version %d -> %d to %s",
+                from_version,
+                to_version,
+                output_path,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to write training manifest for version %d -> %d",
+                from_version,
+                to_version,
+            )
 
     def close(self):
         self.saver.finalize()
