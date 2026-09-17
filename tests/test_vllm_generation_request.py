@@ -810,6 +810,179 @@ def test_matching_placeholder_count_passes_the_guard():
     assert payload["token_ids"] == req.collapsed_input_ids
 
 
+def test_vllm_parse_generation_response_preserves_request_timing_metrics():
+    """Per-request vLLM timings should survive native response parsing."""
+    response = {
+        "request_id": "generate-tokens-cmpl-timing",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "token_ids": [101, 102],
+                "logprobs": {
+                    "content": [
+                        {"token": "a", "logprob": -0.1},
+                        {"token": "b", "logprob": -0.2},
+                    ]
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 128, "completion_tokens": 2},
+        "metrics": {
+            "time_to_first_token_ms": 42.0,
+            "generation_time_ms": 8.0,
+            "queue_time_ms": 12.0,
+            "mean_itl_ms": 4.0,
+            "tokens_per_second": 250.0,
+            "cached_prompt_tokens": 96,
+        },
+    }
+
+    result = VLLMBackend().parse_generation_response(response)
+
+    assert result.output_tokens == [101, 102]
+    assert result.output_logprobs == [-0.1, -0.2]
+    assert result.timing["vllm_request_id"] == "generate-tokens-cmpl-timing"
+    assert result.timing["prompt_tokens"] == 128
+    assert result.timing["time_to_first_token_ms"] == 42.0
+    assert result.timing["queue_time_ms"] == 12.0
+    assert result.timing["cached_prompt_tokens"] == 96
+
+
+def test_vllm_request_output_metrics_are_exported():
+    """AReaL should expose metrics omitted by the vLLM response model."""
+    from types import SimpleNamespace
+
+    from areal.engine.vllm_ext.areal_vllm_server import (
+        _extract_request_timing_metrics,
+    )
+
+    metrics = SimpleNamespace(
+        queued_ts=10.0,
+        scheduled_ts=12.0,
+        first_token_ts=15.0,
+        last_token_ts=25.0,
+        first_token_latency=6.0,
+        num_generation_tokens=11,
+    )
+
+    result = _extract_request_timing_metrics(
+        [SimpleNamespace(metrics=metrics, num_cached_tokens=96)]
+    )
+
+    assert result["queue_time_ms"] == 2000.0
+    assert result["time_to_first_token_ms"] == 6000.0
+    assert result["prefill_time_ms"] == 3000.0
+    assert result["decode_time_ms"] == 10000.0
+    assert result["generation_time_ms"] == 10000.0
+    assert result["mean_itl_ms"] == 1000.0
+    assert result["tokens_per_second"] == 1.0
+    assert result["cached_prompt_tokens"] == 96
+
+
+def test_vllm_request_output_metrics_tolerate_missing_cache_count():
+    """Older vLLM releases may not expose per-request cache-hit tokens."""
+    from types import SimpleNamespace
+
+    from areal.engine.vllm_ext.areal_vllm_server import (
+        _extract_request_timing_metrics,
+    )
+
+    metrics = SimpleNamespace(
+        queued_ts=10.0,
+        scheduled_ts=12.0,
+        first_token_ts=15.0,
+        last_token_ts=25.0,
+        first_token_latency=6.0,
+        num_generation_tokens=11,
+    )
+
+    result = _extract_request_timing_metrics([SimpleNamespace(metrics=metrics)])
+
+    assert "cached_prompt_tokens" not in result
+
+
+def test_engine_ttft_uses_only_first_resumed_segment():
+    """Engine TTFT should not sum first-token latency after pause/resume."""
+    from areal.infra.remote_inf_engine import _first_token_latency_seconds
+
+    result = _first_token_latency_seconds(
+        request_started=10.0,
+        first_http_started=12.0,
+        request_timings=[
+            {"time_to_first_token_ms": 3000.0},
+            {"time_to_first_token_ms": 7000.0},
+        ],
+        fallback=99.0,
+    )
+
+    assert result == 5.0
+
+
+def test_token_in_out_response_receives_captured_metrics(monkeypatch):
+    """The native generate response uses request_id rather than OpenAI id."""
+    from fastapi.responses import JSONResponse
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.setenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "1")
+    request_id = "generate-tokens-request-1"
+    areal_vllm_server._request_timing_metrics[request_id] = {
+        "time_to_first_token_ms": 12.0,
+        "decode_time_ms": 34.0,
+    }
+
+    response = areal_vllm_server._attach_request_timing(
+        JSONResponse({"request_id": request_id, "choices": []})
+    )
+
+    assert b'"time_to_first_token_ms":12.0' in response.body
+    assert b'"decode_time_ms":34.0' in response.body
+    assert request_id not in areal_vllm_server._request_timing_metrics
+
+
+@pytest.mark.parametrize("metrics_enabled", [True, False])
+def test_r3_response_encodes_once_without_json_roundtrip(monkeypatch, metrics_enabled):
+    """Large routed-expert payloads stay structured until the final response."""
+    import json
+
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    loads = json.loads
+    monkeypatch.setenv(
+        "AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", str(int(metrics_enabled))
+    )
+    request_id = "r3-one-encode"
+    routes = "QUJD" * 4096
+    response = server.GenerateResponse(
+        request_id=request_id,
+        choices=[{"index": 0, "token_ids": [42], "routed_experts": routes}],
+    )
+    if metrics_enabled:
+        server._request_timing_metrics[request_id] = {"prefill_time_ms": 12.0}
+
+    def unexpected_json(*args, **kwargs):
+        raise AssertionError("R3 response must not encode or parse a JSONResponse")
+
+    monkeypatch.setattr(server.json, "loads", unexpected_json)
+    monkeypatch.setattr(server.JSONResponse, "render", unexpected_json)
+    renders = []
+    original_render = server.ORJSONResponse.render
+
+    def render(self, content):
+        renders.append(content)
+        return original_render(self, content)
+
+    monkeypatch.setattr(server.ORJSONResponse, "render", render)
+    result = server._attach_request_timing(response)
+    assert len(renders) == 1
+    content = loads(result.body)
+    assert content["choices"][0]["routed_experts"] == routes
+    assert int(result.headers["content-length"]) == len(result.body)
+    if metrics_enabled:
+        assert content["metrics"] == {"prefill_time_ms": 12.0}
+    assert request_id not in server._request_timing_metrics
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("r3,stream", [(False, False), (True, True), (True, False)])
 async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stream):
@@ -820,11 +993,7 @@ async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stre
 
     original = server.JSONResponse({"native": True})
     native = AsyncMock(return_value=original)
-    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
-        GenerateResponse,
-    )
-
-    structured = GenerateResponse(
+    structured = server.GenerateResponse(
         request_id="r3-fast-path", choices=[{"index": 0, "token_ids": [42]}]
     )
     serving = AsyncMock(return_value=structured)
