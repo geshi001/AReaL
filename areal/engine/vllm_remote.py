@@ -327,6 +327,26 @@ class VLLMBackend:
                 sampler_head_ids.append(ids)
                 sampler_head_logprobs.append(logps)
 
+        metrics = response.get("metrics")
+        timing = dict(metrics) if isinstance(metrics, dict) else {}
+        timing.update(
+            {
+                "vllm_request_id": response.get("id") or response.get("request_id"),
+                "prompt_tokens": (response.get("usage") or {}).get("prompt_tokens"),
+                "completion_tokens": (response.get("usage") or {}).get(
+                    "completion_tokens"
+                ),
+            }
+        )
+
+        if stop_reason == "abort" and len(output_tokens) == 0:
+            return HttpGenerationResult(
+                output_tokens=[],
+                output_logprobs=[],
+                stop_reason=stop_reason,
+                timing=timing,
+            )
+
         return HttpGenerationResult(
             output_tokens=output_tokens,
             output_logprobs=output_logprobs,
@@ -334,6 +354,7 @@ class VLLMBackend:
             sampler_head_ids=sampler_head_ids,
             sampler_head_logprobs=sampler_head_logprobs,
             routed_experts=routed_experts,
+            timing=timing,
         )
 
     def build_score_request(
