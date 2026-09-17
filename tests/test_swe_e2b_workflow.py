@@ -20,6 +20,7 @@ def test_swe_env_config_supports_omegaconf_structured_config():
 
     assert config.sandbox_backend == "aenv"
     assert config.opencode_config == {}
+    assert config.sandbox_id_prefix == "sandbox"
     assert config.harness_timeout is None
     assert config.eval_timeout == 900.0
     assert config.session_idle_timeout == 1200.0
@@ -85,6 +86,7 @@ async def test_run_episode_raises_on_sandbox_initialization_failure(
             opencode_provider="areal",
             codex_provider=None,
             sandbox_backend="e2b",
+            sandbox_id_prefix="sandbox",
         )
 
 
@@ -110,6 +112,7 @@ async def test_run_episode_forwards_e2b_and_proxy_session(monkeypatch, tmp_path)
         opencode_provider=None,
         codex_provider=None,
         sandbox_backend="e2b",
+        sandbox_id_prefix="sandbox",
         harness_timeout=222.0,
         eval_timeout=111.0,
         session_idle_timeout=321.0,
@@ -122,6 +125,7 @@ async def test_run_episode_forwards_e2b_and_proxy_session(monkeypatch, tmp_path)
     assert kwargs["override_base_url"] == "http://proxy:9000"
     assert kwargs["override_api_key"] == "trajectory-key"
     assert kwargs["sandbox_backend"] == "e2b"
+    assert kwargs["override_sandbox_id_prefix"] == "sandbox"
     assert kwargs["override_harness_timeout"] == 222.0
     assert kwargs["override_eval_timeout"] == 111.0
     assert kwargs["override_session_idle_timeout"] == 321.0
@@ -151,6 +155,7 @@ async def test_run_episode_forwards_codex_model_and_provider(monkeypatch, tmp_pa
         opencode_provider=None,
         codex_provider="areal",
         sandbox_backend="e2b",
+        sandbox_id_prefix="sandbox",
     )
 
     assert reward == 1.0
@@ -183,6 +188,7 @@ async def test_run_episode_forwards_opencode_model_and_provider(monkeypatch, tmp
         codex_provider=None,
         sandbox_backend="e2b",
         opencode_config={"tools": {"task": False}},
+        sandbox_id_prefix="opencode",
         max_tokens=32768,
         max_completion_tokens=4096,
         harness_timeout=1800.0,
@@ -204,6 +210,7 @@ async def test_run_episode_forwards_opencode_model_and_provider(monkeypatch, tmp
     assert kwargs["override_session_idle_timeout"] == 1200.0
     assert kwargs["override_session_poll_interval"] == 30.0
     assert kwargs["override_terminal_exit_grace"] == 15.0
+    assert kwargs["override_sandbox_id_prefix"] == "opencode"
     assert kwargs["sandbox_backend"] == "e2b"
 
 

@@ -15,6 +15,8 @@ class SWEEnvConfig:
         agent_type: AReaL-SWEAgent agent type to train: ``swe``, ``cc``,
             ``codex``, or ``opencode``.
         sandbox_backend: Remote sandbox provider, ``aenv`` or ``e2b``.
+        sandbox_id_prefix: Prefix for explicit SWE-ReX sandbox IDs. IDs have the
+            form ``<prefix>-<instance_id>-<random suffix>``.
         agent_config: Generic AReaL-SWEAgent config name. When set, this overrides
             the compatibility fields below.
         swe_agent_config: Compatibility config field for ``agent_type=swe``.
@@ -59,6 +61,15 @@ class SWEEnvConfig:
             "help": (
                 "Sandbox backend used by AReaL-SWEAgent. E2B supports Claude Code, "
                 "Codex, and OpenCode; AEnvironment supports SWE and Claude Code."
+            )
+        },
+    )
+    sandbox_id_prefix: str = field(
+        default="sandbox",
+        metadata={
+            "help": (
+                "Prefix for SWE-ReX sandbox IDs. Defaults to 'sandbox'; for "
+                "example, 'opencode' produces opencode-<instance>-<8 hex chars>."
             )
         },
     )
