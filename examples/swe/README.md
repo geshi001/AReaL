@@ -110,6 +110,15 @@ dataset `shuffle` setting. It ignores the training-only `total_train_epochs`,
 `total_train_steps`, and rollout staleness limits. Trajectories are written when
 `rollout.dump_to_file=true`.
 
+For RL training with trajectory dumping enabled, AReaL also writes one consumed-batch
+manifest per committed weight transition under `training_manifest/`. For example,
+`training_manifest/3.jsonl` describes the exact task and logical trajectories used to
+update version 3 into version 4. Each trajectory record points to its source
+`rollout/<dump_version>/<task_id>.jsonl`, including exact JSONL line numbers, token
+version runs, reward, dataset identity, and dynamic-filter status. Filtered-out
+non-empty trajectories remain observable in rollout dumps but never appear in a training
+manifest.
+
 ## 6. Set up the AEnvironment backend
 
 `AENV_SYSTEM_URL` (section 2) must point at a running
