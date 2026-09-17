@@ -1028,6 +1028,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
     ) -> ChatCompletion | AsyncGenerator[ChatCompletionChunk, None]:
         """Override create method to use AReaL engine and cache responses."""
 
+        proxy_request_started_at_ns = time.time_ns()
+        proxy_request_started = time.perf_counter()
+
         is_streaming = not is_omitted(stream) and stream is True
 
         # Extract and validate supported parameters
@@ -1287,7 +1290,11 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
+        engine_call_started_at_ns = time.time_ns()
+        engine_call_started = time.perf_counter()
         response = await self.engine.agenerate(model_request)
+        engine_call_finished = time.perf_counter()
+        engine_call_finished_at_ns = time.time_ns()
         drop_vision_pad_tokens(response, self.vision_pad_ids)
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
 
@@ -1311,7 +1318,18 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             )
 
         proxy_request_finished_at_ns = time.time_ns()
-        response.timing["proxy_request_finished_at_ns"] = proxy_request_finished_at_ns
+        response.timing.update(
+            {
+                "proxy_request_started_at_ns": proxy_request_started_at_ns,
+                "proxy_request_finished_at_ns": proxy_request_finished_at_ns,
+                "proxy_request_total_ms": (time.perf_counter() - proxy_request_started)
+                * 1000,
+                "engine_call_started_at_ns": engine_call_started_at_ns,
+                "engine_call_finished_at_ns": engine_call_finished_at_ns,
+                "engine_call_total_ms": (engine_call_finished - engine_call_started)
+                * 1000,
+            }
+        )
 
         # If streaming is requested, return an async generator
         if is_streaming:
@@ -1550,6 +1568,8 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         **kwargs: Any,
     ) -> Response:
         """Override create method to use AReaL engine"""
+        proxy_request_started_at_ns = time.time_ns()
+        proxy_request_started = time.perf_counter()
         # Initialize IDs and timestamps
         resp_id = f"resp-{uuid.uuid4().hex[:29]}"
         msg_id = f"msg-{uuid.uuid4().hex[:29]}"
@@ -1763,7 +1783,11 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
+        engine_call_started_at_ns = time.time_ns()
+        engine_call_started = time.perf_counter()
         engine_resp = await self.engine.agenerate(model_request)
+        engine_call_finished = time.perf_counter()
+        engine_call_finished_at_ns = time.time_ns()
         drop_vision_pad_tokens(engine_resp, self.vision_pad_ids)
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
 
@@ -1785,6 +1809,20 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                 f"Failed to parse tool calls from output text: {e}, output_text:\n"
                 f"{output_text}"
             )
+
+        proxy_request_finished_at_ns = time.time_ns()
+        engine_resp.timing.update(
+            {
+                "proxy_request_started_at_ns": proxy_request_started_at_ns,
+                "proxy_request_finished_at_ns": proxy_request_finished_at_ns,
+                "proxy_request_total_ms": (time.perf_counter() - proxy_request_started)
+                * 1000,
+                "engine_call_started_at_ns": engine_call_started_at_ns,
+                "engine_call_finished_at_ns": engine_call_finished_at_ns,
+                "engine_call_total_ms": (engine_call_finished - engine_call_started)
+                * 1000,
+            }
+        )
 
         # Extract reasoning tokens from output
         reasoning_token_count = self._count_reasoning_tokens(output_text)
@@ -1820,9 +1858,6 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             ),
             total_tokens=len(engine_resp.input_tokens) + len(engine_resp.output_tokens),
         )
-
-        proxy_request_finished_at_ns = time.time_ns()
-        engine_resp.timing["proxy_request_finished_at_ns"] = proxy_request_finished_at_ns
 
         response = Response(
             id=resp_id,

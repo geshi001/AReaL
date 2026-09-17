@@ -2,8 +2,11 @@
 
 import asyncio
 import inspect
+import json
 import logging
+import os
 from http import HTTPStatus
+from typing import Any
 
 import uvloop
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -17,10 +20,14 @@ from vllm.entrypoints.openai.completion.api_router import (
     create_completion as _decorated_create_completion,
 )
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
     generate as _decorated_generate,
 )
-from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+    GenerateRequest,
+    GenerateResponse,
+)
 from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 from vllm.entrypoints.serve.utils.api_utils import (
@@ -157,7 +164,126 @@ async def areal_pd_quiesce(raw_request: Request):
     return {"quiescent": True}
 
 
+# vLLM 0.18 keeps these timestamps on RequestOutput.metrics but does not expose
+# them in its OpenAI CompletionResponse. Newer releases can expose a `metrics`
+# object directly. Keep the compatibility shim here, in AReaL's server wrapper,
+# instead of patching the installed vLLM package.
+_request_timing_metrics: dict[str, dict[str, float | int]] = {}
+_original_request_output_to_completion_response = (
+    OpenAIServingCompletion.request_output_to_completion_response
+)
 _original_serve_tokens_full_generator = ServingTokens.serve_tokens_full_generator
+
+
+def _per_request_metrics_enabled() -> bool:
+    return os.getenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "0") == "1"
+
+
+def _duration_ms(end: Any, start: Any) -> float | None:
+    if not isinstance(end, int | float) or not isinstance(start, int | float):
+        return None
+    if end <= 0 or start <= 0 or end < start:
+        return None
+    return (float(end) - float(start)) * 1000
+
+
+def _extract_request_timing_metrics(
+    final_res_batch: list[Any],
+) -> dict[str, float | int]:
+    if not final_res_batch:
+        return {}
+    final_output = final_res_batch[0]
+    metrics = getattr(final_output, "metrics", None)
+    if metrics is None:
+        return {}
+
+    queue_ms = _duration_ms(
+        getattr(metrics, "scheduled_ts", None),
+        getattr(metrics, "queued_ts", None),
+    )
+    prefill_ms = _duration_ms(
+        getattr(metrics, "first_token_ts", None),
+        getattr(metrics, "scheduled_ts", None),
+    )
+    decode_ms = _duration_ms(
+        getattr(metrics, "last_token_ts", None),
+        getattr(metrics, "first_token_ts", None),
+    )
+    ttft = getattr(metrics, "first_token_latency", None)
+    ttft_ms = float(ttft) * 1000 if isinstance(ttft, int | float) and ttft > 0 else None
+
+    num_tokens = getattr(metrics, "num_generation_tokens", None)
+    mean_itl_ms = None
+    tokens_per_second = None
+    if isinstance(num_tokens, int) and num_tokens > 1 and decode_ms is not None:
+        output_intervals = num_tokens - 1
+        mean_itl_ms = decode_ms / output_intervals
+        generation_seconds = decode_ms / 1000
+        if generation_seconds > 0:
+            tokens_per_second = output_intervals / generation_seconds
+
+    values = {
+        "queue_time_ms": queue_ms,
+        "time_to_first_token_ms": ttft_ms,
+        "prefill_time_ms": prefill_ms,
+        "generation_time_ms": decode_ms,
+        "decode_time_ms": decode_ms,
+        "mean_itl_ms": mean_itl_ms,
+        "tokens_per_second": tokens_per_second,
+    }
+    result: dict[str, float | int] = {
+        key: value for key, value in values.items() if value is not None
+    }
+
+    # RequestOutput reports how many prompt tokens were skipped by prefix-cache
+    # reuse. Keep this per-request value beside the latency metrics so offline
+    # analysis can distinguish total prompt length from actual prefill work.
+    cached_prompt_tokens = getattr(final_output, "num_cached_tokens", None)
+    if (
+        isinstance(cached_prompt_tokens, int)
+        and not isinstance(cached_prompt_tokens, bool)
+        and cached_prompt_tokens >= 0
+    ):
+        result["cached_prompt_tokens"] = cached_prompt_tokens
+
+    return result
+
+
+def _record_request_timing(request_id: str, final_res_batch: list[Any]) -> None:
+    if not _per_request_metrics_enabled():
+        return
+    timing = _extract_request_timing_metrics(final_res_batch)
+    if timing:
+        _request_timing_metrics[request_id] = timing
+
+
+def _capture_request_output_timing(
+    self,
+    final_res_batch,
+    request,
+    request_id,
+    created_time,
+    model_name,
+    tokenizer,
+    request_metadata,
+):
+    response = _original_request_output_to_completion_response(
+        self,
+        final_res_batch,
+        request,
+        request_id,
+        created_time,
+        model_name,
+        tokenizer,
+        request_metadata,
+    )
+    _record_request_timing(request_id, final_res_batch)
+    return response
+
+
+OpenAIServingCompletion.request_output_to_completion_response = (
+    _capture_request_output_timing
+)
 
 
 async def _capture_token_request_output_timing(
@@ -168,24 +294,35 @@ async def _capture_token_request_output_timing(
     model_name,
     request_metadata,
 ):
+    """Capture final RequestOutput metrics for token-in/token-out responses."""
+    final_res_batch: list[Any] = []
+
+    async def capture_final_output():
+        async for result in result_generator:
+            final_res_batch[:] = [result]
+            yield result
+
     is_pd = "kv_transfer_params" in (request.sampling_params.extra_args or {})
     if is_pd:
         _pd_native_request_ids[request_id] = request.request_id
     try:
-        return await _original_serve_tokens_full_generator(
+        response = await _original_serve_tokens_full_generator(
             self,
             request,
-            result_generator,
+            capture_final_output(),
             request_id,
             model_name,
             request_metadata,
         )
+        _record_request_timing(request_id, final_res_batch)
+        return response
     finally:
         if is_pd:
             _pd_native_request_ids.pop(request_id, None)
 
 
 ServingTokens.serve_tokens_full_generator = _capture_token_request_output_timing
+
 
 class UpdateWeightsRequest(OpenAIBaseModel):
     # The model path with the new weights
@@ -497,6 +634,35 @@ async def _wait_if_paused():
         await _generation_run_event.wait()
 
 
+def _attach_request_timing(response: Any) -> Any:
+    """Add captured metrics to a non-streaming JSON response, if available."""
+    structured = isinstance(response, GenerateResponse)
+    if not _per_request_metrics_enabled():
+        return ORJSONResponse(response.model_dump()) if structured else response
+    if not structured and not isinstance(response, JSONResponse):
+        return response
+
+    content = response.model_dump() if structured else json.loads(response.body)
+    request_id = content.get("id") or content.get("request_id")
+    timing = _request_timing_metrics.pop(request_id, None)
+    if not timing:
+        return ORJSONResponse(content) if structured else response
+
+    content["metrics"] = timing
+    if structured:
+        return ORJSONResponse(content)
+    headers = {
+        key: value
+        for key, value in response.headers.items()
+        if key.lower() not in {"content-length", "content-type"}
+    }
+    return JSONResponse(
+        content=content,
+        status_code=response.status_code,
+        headers=headers,
+    )
+
+
 @router.post(
     "/v1/completions",
     dependencies=[Depends(validate_json_request)],
@@ -517,7 +683,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     # Will not use streaming response here.
     response = await original_create_completion(request, raw_request)
 
-    return response
+    return _attach_request_timing(response)
 
 
 @router.post(
@@ -575,8 +741,9 @@ async def generate(request: GenerateRequest, raw_request: Request):
                 return JSONResponse(
                     content=response.model_dump(), status_code=response.error.code
                 )
-            return ORJSONResponse(response.model_dump())
-        return await original_generate(request, raw_request)
+            return _attach_request_timing(response)
+        response = await original_generate(request, raw_request)
+        return _attach_request_timing(response)
     finally:
         if version is not None:
             _pd_active_requests -= 1

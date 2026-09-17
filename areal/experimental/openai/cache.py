@@ -46,10 +46,13 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         prefix_matcher: PrefixMatcher
         | Callable[[list[dict], list[dict]], bool]
         | None = None,
+        session_started_at_ns: int | None = None,
         **kwargs,
     ):
         self._match_fail_count = 0
         self._session_id = session_id
+        self.session_started_at_ns = session_started_at_ns or time.time_ns()
+        self.session_finished_at_ns: int | None = None
         self._prefix_matcher: Callable[[list[dict], list[dict]], bool] = (
             prefix_matcher if prefix_matcher is not None else default_prefix_matcher
         )
@@ -73,7 +76,9 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         new = InteractionCache(
             session_id=self._session_id,
             prefix_matcher=self._prefix_matcher,
+            session_started_at_ns=self.session_started_at_ns,
         )
+        new.session_finished_at_ns = self.session_finished_at_ns
         memo[id(self)] = new
         return new
 
@@ -226,6 +231,18 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             self.values(), key=lambda x: len(x.messages), reverse=True
         )
         child_msgs = value.messages
+        value.session_started_at_ns = self.session_started_at_ns
+        finished_timestamps = [
+            interaction.model_response.timing.get("proxy_request_finished_at_ns")
+            for interaction in self.values()
+            if interaction.model_response is not None
+            and isinstance(
+                interaction.model_response.timing.get("proxy_request_finished_at_ns"),
+                int,
+            )
+        ]
+        if finished_timestamps:
+            value.previous_response_finished_at_ns = max(finished_timestamps)
 
         for parent in interactions:
             # Skip interactions that are still being processed (output_message_list not set yet)
@@ -416,8 +433,14 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                     else 0
                 ),
             )
+            interaction.session_started_at_ns = self.session_started_at_ns
+            interaction.session_finished_at_ns = self.session_finished_at_ns
             return {interaction.interaction_id: interaction}
         elif style == "individual":
-            return dict(**complete_cache)
+            exported = dict(**complete_cache)
+            for interaction in exported.values():
+                interaction.session_started_at_ns = self.session_started_at_ns
+                interaction.session_finished_at_ns = self.session_finished_at_ns
+            return exported
         else:
             raise ValueError(f"Invalid export interactions style {style}")

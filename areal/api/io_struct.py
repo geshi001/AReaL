@@ -98,6 +98,8 @@ class ModelResponse:
     latency: float = float("inf")
     ttft: float = float("inf")  # Time to first token
     itl: list[float] = field(default_factory=list)  # List of inter-token latencies
+    # Optional per-request timing metadata. This is kept out of training tensors
+    # and is only exported to trajectory diagnostics when available.
     timing: dict[str, Any] = field(default_factory=dict)
 
     # MoE routing (only populated when return_routed_experts=True)
@@ -416,6 +418,7 @@ class HttpGenerationResult:
     output_logprobs: list[float]
     stop_reason: str
     routed_experts: np.ndarray | None = None
+    timing: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

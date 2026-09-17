@@ -68,6 +68,21 @@ RID_CACHE_SIZE = 128
 logger = logging.getLogger("RemoteInfEngine")
 
 
+def _first_token_latency_seconds(
+    request_started: float,
+    first_http_started: float | None,
+    request_timings: list[dict[str, Any]],
+    fallback: float,
+) -> float:
+    """Return engine-call TTFT without adding resumed segment TTFTs."""
+    if first_http_started is None or not request_timings:
+        return fallback
+    ttft_ms = request_timings[0].get("time_to_first_token_ms")
+    if not isinstance(ttft_ms, int | float):
+        return fallback
+    return max(0.0, first_http_started - request_started) + float(ttft_ms) / 1000
+
+
 class GroupedRolloutWorkflow(RolloutWorkflow):
     def __init__(
         self,
@@ -1128,6 +1143,8 @@ class RemoteInfEngine(InferenceEngine):
         accumulated_output_logprobs = []
         accumulated_versions = []
         final_routed_experts: np.ndarray | None = None
+        vllm_request_timings: list[dict[str, Any]] = []
+        first_http_started: float | None = None
 
         # A single "rid" shares the same server to allow KV cache reuse
         pd_transport = self._pd_transport
@@ -1178,6 +1195,10 @@ class RemoteInfEngine(InferenceEngine):
             )
 
             # Loop until the generation is complete
+            http_started_at_ns = time.time_ns()
+            http_started = time.perf_counter()
+            if first_http_started is None:
+                first_http_started = http_started
             if pd_transport is not None:
                 result = await pd_transport.generate(
                     session=session,
@@ -1197,6 +1218,8 @@ class RemoteInfEngine(InferenceEngine):
                     max_retries=self.config.request_retries,
                     timeout=self.config.request_timeout,
                 )
+            http_finished = time.perf_counter()
+            http_finished_at_ns = time.time_ns()
 
             # Assert response is JSON dict (not text/binary from error pages)
             if not isinstance(result, dict):
@@ -1207,6 +1230,25 @@ class RemoteInfEngine(InferenceEngine):
             # Parse response using backend
             gen_result = self.backend.parse_generation_response(result)
             stop_reason = gen_result.stop_reason
+            request_timing = dict(gen_result.timing)
+            request_timing.update(
+                {
+                    "server_addr": server_addr,
+                    "client_http_started_at_ns": http_started_at_ns,
+                    "client_http_finished_at_ns": http_finished_at_ns,
+                    "client_http_total_ms": (http_finished - http_started) * 1000,
+                }
+            )
+            queue_ms = request_timing.get("queue_time_ms")
+            ttft_ms = request_timing.get("time_to_first_token_ms")
+            prefill_ms = request_timing.get("prefill_time_ms")
+            if isinstance(prefill_ms, int | float):
+                request_timing["prefill_and_first_token_ms"] = float(prefill_ms)
+            elif isinstance(queue_ms, int | float) and isinstance(ttft_ms, int | float):
+                request_timing["prefill_and_first_token_ms"] = max(
+                    0.0, float(ttft_ms) - float(queue_ms)
+                )
+            vllm_request_timings.append(request_timing)
 
             if (
                 req.metadata.get("return_routed_experts", False)
@@ -1279,6 +1321,34 @@ class RemoteInfEngine(InferenceEngine):
                 "or the model is not a MoE model."
             )
 
+        def _sum_timing(key: str) -> float | None:
+            values = [
+                float(timing[key])
+                for timing in vllm_request_timings
+                if isinstance(timing.get(key), int | float)
+            ]
+            return sum(values) if values else None
+
+        total_ttft_ms = _sum_timing("time_to_first_token_ms")
+        first_vllm_ttft_ms = (
+            vllm_request_timings[0].get("time_to_first_token_ms")
+            if vllm_request_timings
+            else None
+        )
+        response_timing = {
+            "engine_total_ms": latency * 1000,
+            "vllm_queue_time_ms": _sum_timing("queue_time_ms"),
+            "vllm_ttft_ms": first_vllm_ttft_ms,
+            "vllm_total_ttft_ms": total_ttft_ms,
+            "vllm_prefill_and_first_token_ms": _sum_timing(
+                "prefill_and_first_token_ms"
+            ),
+            "vllm_prefill_ms": _sum_timing("prefill_time_ms"),
+            "vllm_generation_time_ms": _sum_timing("generation_time_ms"),
+            "vllm_decode_ms": _sum_timing("decode_time_ms"),
+            "vllm_requests": vllm_request_timings,
+        }
+
         response = ModelResponse(
             input_tokens=req.input_ids[
                 : len(req.input_ids) - len(accumulated_output_tokens)
@@ -1289,7 +1359,13 @@ class RemoteInfEngine(InferenceEngine):
             output_versions=accumulated_versions,
             stop_reason=stop_reason,
             latency=latency,
-            ttft=latency,  # Simplified for non-streaming
+            ttft=_first_token_latency_seconds(
+                start_time,
+                first_http_started,
+                vllm_request_timings,
+                latency,
+            ),
+            timing=response_timing,
             tokenizer=req.tokenizer,
             processor=req.processor,
             routed_experts=final_routed_experts,

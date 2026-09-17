@@ -1,0 +1,78 @@
+"""Tests for request/session timing metadata exported with agent trajectories."""
+
+from areal.api import ModelResponse
+from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.types import InteractionWithTokenLogpReward
+
+
+def _interaction(
+    interaction_id: str,
+    messages: list[dict],
+    output_message: dict,
+    *,
+    request_started_at_ns: int,
+    request_finished_at_ns: int,
+) -> InteractionWithTokenLogpReward:
+    response = ModelResponse(
+        input_tokens=[1, 2],
+        output_tokens=[3],
+        output_logprobs=[-0.1],
+        output_versions=[0],
+        timing={
+            "proxy_request_started_at_ns": request_started_at_ns,
+            "proxy_request_finished_at_ns": request_finished_at_ns,
+            "vllm_queue_time_ms": 2.0,
+            "vllm_prefill_and_first_token_ms": 3.0,
+            "vllm_generation_time_ms": 4.0,
+        },
+    )
+    interaction = InteractionWithTokenLogpReward(
+        model_response=response,
+        messages=messages,
+        output_message_list=[output_message],
+        chat_template_type="concat",
+    )
+    interaction.interaction_id = interaction_id
+    return interaction
+
+
+def test_concat_timing_path_records_tool_gap_and_session_bounds():
+    """A child leaf should export parent timing plus the intervening tool gap."""
+    cache = InteractionCache(session_id="session-1", session_started_at_ns=100_000_000)
+    parent_messages = [{"role": "user", "content": "fix it"}]
+    parent_output = {"role": "assistant", "content": "call tool"}
+    parent = _interaction(
+        "parent",
+        parent_messages,
+        parent_output,
+        request_started_at_ns=200_000_000,
+        request_finished_at_ns=300_000_000,
+    )
+    cache["parent"] = parent
+
+    child = _interaction(
+        "child",
+        [
+            *parent_messages,
+            parent_output,
+            {"role": "tool", "content": "done"},
+        ],
+        {"role": "assistant", "content": "finished"},
+        request_started_at_ns=450_000_000,
+        request_finished_at_ns=500_000_000,
+    )
+    cache["child"] = child
+    cache.session_finished_at_ns = 700_000_000
+
+    exported = cache.export_interactions(style="concat")
+    tensor_dict = exported["child"].to_tensor_dict()
+    timing_path = tensor_dict["request_timings"][0]
+
+    assert [item["interaction_id"] for item in timing_path] == ["parent", "child"]
+    assert timing_path[0]["session_startup_before_first_request_ms"] == 100.0
+    assert timing_path[1]["tool_or_sandbox_gap_before_request_ms"] == 150.0
+    assert tensor_dict["session_timings"][0]["session_total_ms"] == 600.0
+    assert (
+        tensor_dict["session_timings"][0]["session_tail_after_last_response_ms"]
+        == 200.0
+    )

@@ -71,7 +71,10 @@ class InteractionWithTokenLogpReward:
     r3_num_moe_layers: int | None = None
     r3_topk: int | None = None
     r3_moe_layer_indices: tuple[int, ...] | None = None
-    _cache: dict[str, torch.Tensor] | None = None
+    _cache: dict[str, Any] | None = None
+    previous_response_finished_at_ns: int | None = None
+    session_started_at_ns: int | None = None
+    session_finished_at_ns: int | None = None
 
     # Request-scoped telemetry state. Kept only in the live proxy cache so
     # behavior metrics can distinguish declared tools from malformed names.
@@ -199,7 +202,74 @@ class InteractionWithTokenLogpReward:
         parent_len = len(self.parent.messages + self.parent.output_message_list)
         return self.messages[parent_len:]
 
-    def to_tensor_dict(self) -> dict[str, torch.Tensor]:
+    def request_timing_record(self) -> dict[str, Any]:
+        """Return serializable timing metadata for this model interaction."""
+        resp = self.model_response
+        if resp is None:
+            return {}
+        record = dict(resp.timing)
+        record.update(
+            {
+                "interaction_id": self.interaction_id,
+                "parent_interaction_id": (
+                    self.parent.interaction_id if self.parent is not None else None
+                ),
+                "input_tokens": resp.input_len,
+                "output_tokens": resp.output_len,
+            }
+        )
+        request_started_at_ns = record.get("proxy_request_started_at_ns")
+        if isinstance(request_started_at_ns, int):
+            if self.previous_response_finished_at_ns is not None:
+                record["tool_or_sandbox_gap_before_request_ms"] = max(
+                    0.0,
+                    (request_started_at_ns - self.previous_response_finished_at_ns)
+                    / 1e6,
+                )
+            elif self.session_started_at_ns is not None:
+                record["session_startup_before_first_request_ms"] = max(
+                    0.0,
+                    (request_started_at_ns - self.session_started_at_ns) / 1e6,
+                )
+        return record
+
+    def request_timing_path(self) -> list[dict[str, Any]]:
+        """Return parent timings followed by the current interaction timing."""
+        current = self.request_timing_record()
+        if self.parent is None:
+            return [current] if current else []
+        parent_path = self.parent.request_timing_path()
+        return [*parent_path, current] if current else parent_path
+
+    def session_timing_record(self) -> dict[str, Any]:
+        """Return session bounds and the post-generation tail duration."""
+        record: dict[str, Any] = {
+            "session_started_at_ns": self.session_started_at_ns,
+            "session_finished_at_ns": self.session_finished_at_ns,
+        }
+        if (
+            self.session_started_at_ns is not None
+            and self.session_finished_at_ns is not None
+        ):
+            record["session_total_ms"] = (
+                self.session_finished_at_ns - self.session_started_at_ns
+            ) / 1e6
+        response_finished_at_ns = (
+            self.model_response.timing.get("proxy_request_finished_at_ns")
+            if self.model_response is not None
+            else None
+        )
+        if (
+            isinstance(response_finished_at_ns, int)
+            and self.session_finished_at_ns is not None
+        ):
+            record["session_tail_after_last_response_ms"] = max(
+                0.0,
+                (self.session_finished_at_ns - response_finished_at_ns) / 1e6,
+            )
+        return record
+
+    def to_tensor_dict(self) -> dict[str, Any]:
         if self._cache is not None:
             return self._cache
         resp = self.model_response
@@ -296,6 +366,8 @@ class InteractionWithTokenLogpReward:
             # reward
             rewards=torch.tensor([float(reward)]),
             is_truncated=torch.tensor([resp.stop_reason == "length"], dtype=torch.bool),
+            request_timings=[self.request_timing_path()],
+            session_timings=[self.session_timing_record()],
         )
         if routed_experts is not None and r3_routing_valid is not None:
             result["routed_experts"] = routed_experts
