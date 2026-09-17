@@ -115,9 +115,10 @@ class SWEAgentWorkflow:
     """AReaL-SWEAgent workflow for AReaL proxy mode.
 
     This workflow runs an AReaL-SWEAgent agent type (``swe``, ``cc``,
-    ``codex``, or ``opencode``) on SWE-bench style records in sandboxed
-    environments. The agent's LLM calls are routed through AReaL's proxy server
-    for on-policy RL training.
+    ``codex``, or ``opencode``) on normalized R2E-Gym, Scale-SWE, SWE-bench,
+    SWE-rebench-V2, or Multi-SWE-bench records in sandboxed environments. The
+    agent's LLM calls are routed through
+    AReaL's proxy server for on-policy RL training.
 
     The workflow delegates to AReaL-SWEAgent's ``run_agent_with_reward``, passing
     the AReaL proxy URL + per-rollout API key as explicit kwargs so that the
@@ -164,6 +165,7 @@ class SWEAgentWorkflow:
                 - instance_id (str): SWE-bench instance ID
                 - problem_statement (str): The GitHub issue description
                 - eval_script (str): Shell script for reward evaluation
+                - eval_setup_script (str): Optional trusted grader preparation
                 - image/image_url (str): E2B image routing metadata value
                 - workdir (str): Repository path in the image (default /testbed)
             **extra_kwargs: Additional kwargs injected by AReaL proxy infra:
