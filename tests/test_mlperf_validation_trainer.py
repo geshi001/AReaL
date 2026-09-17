@@ -265,6 +265,8 @@ def test_pd_colocation_exports_actor_stats_before_resuming_inference(trainer_fac
     trainer._maybe_inject_r3_workflow_kwargs = Mock(return_value={})
     trainer._requires_proxy_workflow = Mock(return_value=False)
     for method in (
+        "_collect_training_manifest_records",
+        "_write_training_manifest",
         "_offload_rollout",
         "_onload_model",
         "_evaluate",
