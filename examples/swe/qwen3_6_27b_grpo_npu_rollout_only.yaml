@@ -1,0 +1,379 @@
+experiment_name: qwen36_27b_grpo_npu
+trial_name: trial0
+
+seed: 42
+enable_offload: false
+total_train_epochs: 1
+tokenizer_path: ${actor.path}
+
+post_exit_hook: ""
+
+cluster:
+  n_nodes: 4
+  n_gpus_per_node: 16
+  fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-rollout
+  name_resolve:
+    type: nfs
+    nfs_record_root: /data/efs_25/g00844519/areal_fileroots/name_resolve-qwen36-27b-rollout
+
+scheduler:
+  type: ray
+
+gconfig:
+  n_samples: 1
+  min_new_tokens: 0
+  max_new_tokens: 8192
+  max_tokens: 131072
+  greedy: false
+  temperature: 1.0
+  top_p: 0.95
+  top_k: -1
+
+rollout:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  backend: "vllm:d32p1t2"
+  max_concurrent_rollouts: 64
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 0
+  enable_rollout_tracing: true
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
+        NCCL_TIMEOUT: 600
+        PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+        PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout"
+        SWE_SANDBOX_BACKEND: "e2b"
+        SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
+        AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
+        SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
+        SWEREX_GATEWAY_PROXY_URL: "http://7.237.95.100:30091"
+        SWEREX_GATEWAY_API_KEY: "devai-123"
+        SWEREX_SANDBOX_COMMAND_API: "auto"
+        AWEAGENT_SWEREX_POD_NAME_PREFIX: "sandbox"
+        AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE: "${oc.env:AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE,}"
+        TASK_QUEUE_ENABLE: "1"
+        HCCL_EXEC_TIMEOUT: "7200"
+        HCCL_OP_EXPANSION_MODE: "AIV"
+        ACL_DEVICE_SYNC_TIMEOUT: "7200"
+        HCCL_EVENT_TIMEOUT: "7300"
+        HCCL_ASYNC_ERROR_HANDLING: "0"
+        ACL_STREAM_TIMEOUT: "7300000"
+        HCCL_CONNECT_TIMEOUT: "7200"
+        PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        AWEX_USE_BATCH_SEND_RECV: "0"
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  dump_to_file: true
+  setup_timeout: 900.0
+  request_timeout: 20000.0
+  request_retries: 3
+  pause_grace_period: 30
+  agent:
+    mode: inline
+    admin_api_key: my-admin-key-123
+    tool_call_parser: qwen3_coder
+    reasoning_parser: qwen3
+    chat_template_type: concat
+    keep_all_reasoning: true
+    engine_max_tokens: ${gconfig.max_tokens}
+    max_completion_tokens: ${gconfig.max_new_tokens}
+    temperature: ${gconfig.temperature}
+    top_p: ${gconfig.top_p}
+    top_k: ${gconfig.top_k}
+    export_style: concat
+    turn_discount: 1.0
+    session_timeout_seconds: 9600
+    prefix_matcher: examples.swe.prefix_matchers.swe_prefix_matcher
+    message_preprocessors:
+      - examples.swe.preprocessors.StripOpenCodeEnvironmentDate
+
+actor:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  backend: "megatron:d1p2t4"
+  path: /data/efs/models/Qwen3.6-27B
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  grad_reduce_dtype: float32
+  mb_spec:
+    n_mbs: 1
+    granularity: 1
+    max_tokens_per_mb: 131072
+    n_mbs_divisor: 1
+  optimizer:
+    type: adam
+    lr: 1.0e-6
+    weight_decay: 0.1
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.0
+  weight_update_mode: xccl
+  megatron:
+    bridge_type: megatron-bridge
+    use_bridge_for_update_weights: true
+    enable_mtp: false
+  mindspeed:
+    swap_optimizer: true
+    use_fused_swiglu: true
+    position_embedding_type: "rope"
+  eps_clip: 0.2
+  eps_clip_higher: 0.28
+  c_clip: 10.0
+  temperature: ${gconfig.temperature}
+  kl_ctl: 0.0
+  ppo_n_minibatches: 4
+  loss_aggregation: traj-mean
+  recompute_logprob: false
+  prox_logp_method: recompute
+  use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    upper: 5.0
+  discount: 1.0
+  gae_lambda: 1.0
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  reward_clip: 5.0
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+    eps: 1.0e-5
+  adv_norm:
+    mean_level: null
+    std_level: null
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
+        NCCL_TIMEOUT: 600
+        PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+        PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout"
+        SWE_SANDBOX_BACKEND: "e2b"
+        SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
+        AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
+        SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
+        SWEREX_GATEWAY_PROXY_URL: "http://7.237.95.100:30091"
+        SWEREX_GATEWAY_API_KEY: "devai-123"
+        SWEREX_SANDBOX_COMMAND_API: "auto"
+        AWEAGENT_SWEREX_POD_NAME_PREFIX: "sandbox"
+        AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE: "${oc.env:AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE,}"
+        TASK_QUEUE_ENABLE: "2"
+        HCCL_EXEC_TIMEOUT: "7200"
+        HCCL_OP_EXPANSION_MODE: "AIV"
+        ACL_DEVICE_SYNC_TIMEOUT: "7200"
+        HCCL_EVENT_TIMEOUT: "7300"
+        HCCL_ASYNC_ERROR_HANDLING: "0"
+        ACL_STREAM_TIMEOUT: "7300000"
+        HCCL_CONNECT_TIMEOUT: "7200"
+        PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        TORCH_COMPILE_DISABLE: "1"
+        OMP_PROC_BIND: "false"
+        OMP_NUM_THREADS: "10"
+        VLLM_ASCEND_ENABLE_FLASHCOMM1: "0"
+        VLLM_ASCEND_ENABLE_FUSED_MC2: "0"
+        VLLM_ASCEND_ENABLE_NZ: "0"
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+        AWEX_USE_BATCH_SEND_RECV: "0"
+
+ref:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  backend: ${actor.backend}
+  path: ${actor.path}
+  init_from_scratch: false
+  disable_dropout: false
+  dtype: ${actor.dtype}
+  mb_spec:
+    n_mbs: 1
+    granularity: 1
+    max_tokens_per_mb: 131072
+    n_mbs_divisor: 1
+  optimizer: null
+  scheduling_strategy:
+    type: colocation
+    target: actor
+  scheduling_spec: ${actor.scheduling_spec}
+
+econfig:
+  dataset_path: ""
+  agent_type: opencode
+  sandbox_backend: e2b
+  sandbox_id_prefix: geshi-oc-rollout
+  agent_config: ""
+  swe_agent_config: 1_0_0/min-swe-agent-train-top1
+  cc_agent_config: train_cc_time3600
+  codex_agent_config: train_codex_time3600
+  opencode_agent_config: train_opencode_time3600
+  agent_root: /data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent
+  swe_agent_root: /data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent
+  llm_model: ""
+  opencode_provider: ""
+  opencode_config:
+    # compaction:
+    #   auto: false
+    #   prune: false
+    tools:
+      task: false
+    permission:
+      "*": allow
+      task:
+        "*": deny
+    agent:
+      build:
+        steps: 100
+        permission:
+          task:
+            "*": deny
+      title:
+        disable: true
+  codex_provider: ""
+  max_tokens: ${gconfig.max_tokens}
+  max_completion_tokens: ${gconfig.max_new_tokens}
+  harness_timeout: 6000.0
+  eval_timeout: 900.0
+  session_idle_timeout: 4800.0
+  session_poll_interval: 30.0
+  terminal_exit_grace: 15.0
+  timeout: 9000.0
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  dtype: ${actor.dtype}
+  context_length: 131072
+  max_prefill_tokens: 131071
+  max_running_requests: 16
+  mem_fraction_static: 0.85
+  chunked_prefill_size: 8192
+  cuda_graph_max_bs: 16
+  schedule_policy: fcfs
+  attention_backend: fa3
+  log_level: info
+  log_requests: false
+  sampling_backend: pytorch
+  enable_memory_saver: false
+  disable_radix_cache: false
+  triton_attention_num_kv_splits: 16
+  disable_custom_all_reduce: true
+  disable_cuda_graph: false
+
+vllm:
+  model: ${actor.path}
+  seed: ${seed}
+  skip_tokenizer_init: false
+  dtype: ${actor.dtype}
+  max_model_len: ${gconfig.max_tokens}
+  gpu_memory_utilization: 0.8
+  disable_sliding_window: false
+  enforce_eager: false
+  no_enable_chunked_prefill: false
+  enable_expert_parallel: false
+  no_enable_prefix_caching: false
+  # max_num_batched_tokens: 8192
+  max_num_seqs: 64
+  compilation_config:
+    cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+    cudagraph_mode: FULL_DECODE_ONLY
+  additional_config:
+    enable_cpu_binding: true
+  gdn_prefill_backend: triton
+  # speculative_config:
+  #   method: mtp
+  #   num_speculative_tokens: 3
+
+awex:
+  meta_server_addr: auto
+  comm_backend: hccl
+  weights_exchange_ipc_backend: cpu
+  weights_comm_nccl_group_size: 1
+  weights_validation_steps: 0
+  validate_weights_every_n_steps: 1
+  enable_debug_mode: false
+
+train_dataset:
+  batch_size: 256
+  shuffle: true
+  pin_memory: true
+  num_workers: 4
+  # path: /data/efs/g00844519/data/Scale-SWE/processed_to_upload.jsonl
+  # path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-train-500-260418.parquet
+  path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-bench-verified-481.parquet
+  # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train.parquet
+  type: rl
+  max_length: 32768
+  drop_last: true
+
+valid_dataset:
+  batch_size: 256
+  shuffle: false
+  pin_memory: true
+  num_workers: 4
+  path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-bench-verified-481.parquet
+  type: rl
+  drop_last: false
+
+# Utilities
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+
+recover:
+  mode: disabled
+  retries: 3
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: 1
+  freq_secs: null
+  no_save_optim: false
+  no_load_optim: false
+  freq_steps: 10
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+
+perf_tracer:
+  enabled: false
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  session_tracer:
+    enabled: false

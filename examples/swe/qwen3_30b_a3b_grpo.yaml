@@ -1,35 +1,33 @@
-experiment_name: qwen3_30b_a3b_grpo
+experiment_name: qwen3_30b_grpo_npu
 trial_name: trial0
 
 seed: 42
-enable_offload: true
-total_train_epochs: 10
-total_train_steps: 100
+enable_offload: false
+total_train_epochs: 1000
 tokenizer_path: ${actor.path}
 
 post_exit_hook: ""
 
 cluster:
-  # 4 nodes x 8 GPUs: 2 for rollout (SGLang), 2 for actor (Megatron).
-  n_nodes: 4
-  n_gpus_per_node: 8
-  fileroot: /tmp/areal/experiments
+  n_nodes: 6
+  n_gpus_per_node: 16
+  fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-30b-training-grpo
   name_resolve:
     type: nfs
-    nfs_record_root: /tmp/areal/name_resolve
+    nfs_record_root: /data/efs_25/g00844519/areal_fileroots/name_resolve
 
 scheduler:
-  type: slurm
+  type: ray
 
 gconfig:
-  n_samples: 4
+  n_samples: 8
   min_new_tokens: 0
-  max_new_tokens: 98304
-  max_tokens: 131071
+  max_new_tokens: 8192
+  max_tokens: 65536
   greedy: false
   temperature: 1.0
-  top_p: 1.0
-  top_k: 1000000
+  top_p: 0.95
+  top_k: -1
 
 eval_gconfig:
   n_samples: 1
@@ -37,13 +35,43 @@ eval_gconfig:
 rollout:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
-  backend: "sglang:d4t8p1"
-  max_concurrent_rollouts: 32
+  backend: "vllm:d16p1t4"
+  max_concurrent_rollouts: 64
   queue_size: null
   consumer_batch_size: ${train_dataset.batch_size}
   max_head_offpolicyness: 4
   enable_rollout_tracing: true
-  scheduling_spec: ${actor.scheduling_spec}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
+        NCCL_TIMEOUT: 600
+        PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+        PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL"
+        SWE_SANDBOX_BACKEND: "e2b"
+        SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent"
+        AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent"
+        SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
+        SWEREX_GATEWAY_PROXY_URL: "http://7.237.95.100:30091"
+        SWEREX_GATEWAY_API_KEY: "devai-123"
+        SWEREX_SANDBOX_COMMAND_API: "auto"
+        AWEAGENT_SWEREX_POD_NAME_PREFIX: "sandbox"
+        AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE: "${oc.env:AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE,}"
+        VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        TASK_QUEUE_ENABLE: "1"
+        HCCL_EXEC_TIMEOUT: "7200"
+        HCCL_OP_EXPANSION_MODE: "AIV"
+        ACL_DEVICE_SYNC_TIMEOUT: "7200"
+        HCCL_EVENT_TIMEOUT: "7300"
+        HCCL_ASYNC_ERROR_HANDLING: "0"
+        ACL_STREAM_TIMEOUT: "7300000"
+        HCCL_CONNECT_TIMEOUT: "7200"
+        PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        AWEX_USE_BATCH_SEND_RECV: "0"
   fileroot: ${cluster.fileroot}
   tokenizer_path: ${tokenizer_path}
   dump_to_file: true
@@ -53,8 +81,7 @@ rollout:
   pause_grace_period: 30
   agent:
     mode: inline
-    # admin_api_key is injected by the launcher; not stored in YAML.
-    admin_api_key: ${oc.env:SWE_RL_ADMIN_API_KEY}
+    admin_api_key: my-admin-key-123
     tool_call_parser: qwen3_coder
     reasoning_parser: qwen3
     chat_template_type: concat
@@ -65,21 +92,20 @@ rollout:
     top_k: ${gconfig.top_k}
     export_style: concat
     turn_discount: 1.0
-    session_timeout_seconds: 3600
+    session_timeout_seconds: 9600
     prefix_matcher: examples.swe.prefix_matchers.swe_prefix_matcher
     message_preprocessors:
       - examples.swe.preprocessors.StripOpenCodeEnvironmentDate
-      - examples.swe.preprocessors.StripAnthropicBillingHeader
-      - examples.swe.preprocessors.StripAllSystemReminders
-      - examples.swe.preprocessors.StripAnthropicCacheFields
-      - examples.swe.preprocessors.NormalizeToolCallArguments
 
 actor:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
-  # attn DP4 PP1 TP4 CP2; ffn DP4 PP1 EP8. CP=2 shards long sequences.
-  backend: "megatron:(attn:d4p1t4c2|ffn:d4p1e8)"
-  path: /path/to/Qwen3-Coder-30B-A3B-Instruct
+  # backend: "megatron:(attn:d2p4t4c1|ffn:d1p4t1e8)"
+  # backend: "megatron:(attn:d4p2t4c1|ffn:d2p2t1e8)"
+  # backend: "megatron:(attn:d4p4t4c1|ffn:d2p4t1e8)"  # 4 nodes
+  # backend: "megatron:(attn:d1p4t4c4|ffn:d1p4t1e16)" # 4 nodes
+  backend: "megatron:(attn:d1p2t4c4|ffn:d1p2t1e16)" # 2 nodes
+  path: /data/efs/models/Qwen3-Coder-30B-A3B-Instruct
   init_from_scratch: false
   disable_dropout: true
   gradient_checkpointing: true
@@ -92,43 +118,46 @@ actor:
     n_mbs_divisor: 1
   optimizer:
     type: adam
-    lr: 3.0e-6
-    weight_decay: 0.01
+    lr: 1.0e-6
+    weight_decay: 0.1
     beta1: 0.9
     beta2: 0.999
     eps: 1.0e-8
     lr_scheduler_type: constant
     gradient_clipping: 1.0
-    warmup_steps_proportion: 0.001
+    warmup_steps_proportion: 0.0
+  weight_update_mode: awex
   megatron:
-    wrap_with_ddp: true
-    ddp:
-      grad_reduce_in_fp32: true
-      overlap_grad_reduce: true
-      overlap_param_gather: false
-      use_distributed_optimizer: true
-    use_deterministic_algorithms: true
-    enable_fp32_lm_head: false
-    cross_entropy_loss_fusion: false
-    recompute_granularity: full
-    recompute_method: uniform
-    recompute_num_layers: 1
-    moe_router_dtype: fp32
-    moe_token_dispatcher_type: alltoall
-    moe_router_bias_update_rate: 0.0
+    bridge_type: megatron-bridge
+    use_bridge_for_update_weights: true
+    # num_layers_in_first_pipeline_stage: 13
+    # num_layers_in_last_pipeline_stage: 1
+    num_layers_in_first_pipeline_stage: 30
+    num_layers_in_last_pipeline_stage: 18
+  mindspeed:
+    swap_optimizer: true
+    use_fused_swiglu: true
+    moe_alltoall_overlap_comm: true
+    moe_grouped_gemm: true
+    moe_zero_memory: disable
+    moe_permute_fusion: true
+    gemm_gradient_accumulation_fusion: false
+    position_embedding_type: "rope"
   eps_clip: 0.2
   eps_clip_higher: 0.28
+  c_clip: 10.0
   temperature: ${gconfig.temperature}
   kl_ctl: 0.0
-  ppo_n_minibatches: 1
+  ppo_n_minibatches: 4
+  loss_aggregation: traj-mean
   recompute_logprob: false
   prox_logp_method: recompute
   use_decoupled_loss: true
   rejection_sampling:
     level: token
-    action: mask
+    action: clamp
     metric: ratio
-    upper: 5.0
+    upper: 2.0
   discount: 1.0
   gae_lambda: 1.0
   reward_scaling: 1.0
@@ -149,35 +178,39 @@ actor:
       gpu: 1
       cpu: 4
       mem: 32
-      exclusive: true
-      reservation: null
-      nodelist: null
-      exclude: null
-      image: /path/to/areal.sif
       cmd: python3 -m areal.infra.rpc.rpc_server
       env_vars:
+        AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
         NCCL_TIMEOUT: 600
         PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
-        # Point HOME and caches at shared storage to avoid filling the
-        # container's small default HOME during JIT compilation.
-        HOME: "/path/to/cache/home"
-        HF_HOME: "/path/to/cache/hf"
-        XDG_CACHE_HOME: "/path/to/cache/xdg"
-        # Workers must import both AReaL and the external AReaL-SWEAgent.
-        PYTHONPATH: "/path/to/AReaL-SWEAgent:/path/to/AReaL"
-        AENV_SYSTEM_URL: "http://your-aenv-service:8080"
-        SWE_SANDBOX_BACKEND: "${oc.env:SWE_SANDBOX_BACKEND,aenv}"
-        SWE_AGENT_ROOT: "/path/to/AReaL-SWEAgent"
-        AWEAGENT_ROOT: "/path/to/AReaL-SWEAgent"
-        OPENAI_MODEL: "Qwen3-Coder-30B-A3B-Instruct"
-        # E2B-compatible gateway settings. They are unused on the AEnv path.
-        E2B_API_KEY: "${oc.env:E2B_API_KEY,}"
-        AWEAGENT_E2B_IMAGE_METADATA_KEY: "${oc.env:AWEAGENT_E2B_IMAGE_METADATA_KEY,}"
-        AWEAGENT_E2B_SIZE: "${oc.env:AWEAGENT_E2B_SIZE,md}"
-        AWEAGENT_NODE_TARBALL: "${oc.env:AWEAGENT_NODE_TARBALL,}"
-        AWEAGENT_CC_TARBALL: "${oc.env:AWEAGENT_CC_TARBALL,}"
-        AWEAGENT_CODEX_TARBALL: "${oc.env:AWEAGENT_CODEX_TARBALL,}"
-        AWEAGENT_OPENCODE_TARBALL: "${oc.env:AWEAGENT_OPENCODE_TARBALL,}"
+        PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL"
+        SWE_SANDBOX_BACKEND: "e2b"
+        SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent"
+        AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent"
+        SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
+        SWEREX_GATEWAY_PROXY_URL: "http://7.237.95.100:30091"
+        SWEREX_GATEWAY_API_KEY: "devai-123"
+        SWEREX_SANDBOX_COMMAND_API: "auto"
+        AWEAGENT_SWEREX_POD_NAME_PREFIX: "sandbox"
+        AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE: "${oc.env:AWEAGENT_SWEREX_OPENCODE_ARTIFACT_IMAGE,}"
+        VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        TASK_QUEUE_ENABLE: "1"
+        HCCL_EXEC_TIMEOUT: "7200"
+        HCCL_OP_EXPANSION_MODE: "AIV"
+        ACL_DEVICE_SYNC_TIMEOUT: "7200"
+        HCCL_EVENT_TIMEOUT: "7300"
+        HCCL_ASYNC_ERROR_HANDLING: "0"
+        ACL_STREAM_TIMEOUT: "7300000"
+        HCCL_CONNECT_TIMEOUT: "7200"
+        PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        TORCH_COMPILE_DISABLE: "1"
+        OMP_PROC_BIND: "false"
+        OMP_NUM_THREADS: "10"
+        VLLM_ASCEND_ENABLE_FLASHCOMM1: "0"
+        VLLM_ASCEND_ENABLE_FUSED_MC2: "0"
+        VLLM_ASCEND_ENABLE_NZ: "0"
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+        AWEX_USE_BATCH_SEND_RECV: "0"
 
 ref:
   experiment_name: ${experiment_name}
@@ -198,22 +231,24 @@ ref:
     target: actor
   scheduling_spec: ${actor.scheduling_spec}
 
-# SWE-bench agent environment. Set agent_type=cc, codex, or opencode to train a
-# delegated CLI through the same proxy path. Codex/OpenCode require E2B.
 econfig:
   dataset_path: ""
-  agent_type: ${oc.env:SWE_AGENT_TYPE,swe}
-  sandbox_backend: ${oc.env:SWE_SANDBOX_BACKEND,aenv}
+  agent_type: opencode
+  sandbox_backend: e2b
+  sandbox_id_prefix: geshi-oc-30b
   agent_config: ""
   swe_agent_config: 1_0_0/min-swe-agent-train-top1
   cc_agent_config: train_cc_time3600
   codex_agent_config: train_codex_time3600
   opencode_agent_config: train_opencode_time3600
-  agent_root: /path/to/AReaL-SWEAgent
-  swe_agent_root: /path/to/AReaL-SWEAgent
+  agent_root: /data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent
+  swe_agent_root: /data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL/AReaL-SWEAgent
   llm_model: ""
   opencode_provider: ""
   opencode_config:
+    # compaction:
+    #   auto: false
+    #   prune: false
     tools:
       task: false
     permission:
@@ -231,12 +266,12 @@ econfig:
   codex_provider: ""
   max_tokens: ${gconfig.max_tokens}
   max_completion_tokens: ${gconfig.max_new_tokens}
-  harness_timeout: 1800.0
+  harness_timeout: 6000.0
   eval_timeout: 900.0
-  session_idle_timeout: 1200.0
+  session_idle_timeout: 4800.0
   session_poll_interval: 30.0
   terminal_exit_grace: 15.0
-  timeout: 3600.0
+  timeout: 9000.0
 
 sglang:
   model_path: ${actor.path}
@@ -260,24 +295,55 @@ sglang:
   disable_custom_all_reduce: true
   disable_cuda_graph: false
 
-# Datasets: SWE-bench style jsonl with instance_id / problem_statement /
-# eval_script per line.
+vllm:
+  model: ${actor.path}
+  seed: ${seed}
+  skip_tokenizer_init: false
+  dtype: ${actor.dtype}
+  max_model_len: ${gconfig.max_tokens}
+  gpu_memory_utilization: 0.6
+  enforce_eager: false
+  no_enable_chunked_prefill: false
+  enable_expert_parallel: true
+  no_enable_prefix_caching: false
+  # max_num_batched_tokens: 8192
+  # max_num_seqs: 32
+  compilation_config:
+    cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+    cudagraph_mode: FULL_DECODE_ONLY
+  additional_config:
+    enable_cpu_binding: true
+
+awex:
+  meta_server_addr: auto
+  comm_backend: hccl
+  weights_exchange_ipc_backend: cpu
+  weights_comm_nccl_group_size: 1
+  weights_validation_steps: 0
+  validate_weights_every_n_steps: 1
+  enable_debug_mode: false
+
 train_dataset:
-  batch_size: 4
+  batch_size: 64
   shuffle: true
   pin_memory: true
   num_workers: 4
-  path: /path/to/swe_bench_rl.jsonl
+  # path: /data/efs/g00844519/data/Scale-SWE/processed_to_upload.jsonl
+  # path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-train-500-260418.parquet
+  # path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-bench-verified-481.parquet
+  path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train.parquet
+  # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train-random-16-overfit-low.parquet
+  # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train-random-16-overfit-medium.parquet
   type: rl
   max_length: 32768
   drop_last: true
 
 valid_dataset:
-  batch_size: 4
+  batch_size: 256
   shuffle: false
   pin_memory: true
   num_workers: 4
-  path: /path/to/swe_bench_rl.jsonl
+  path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-bench-verified-481.parquet
   type: rl
   drop_last: false
 
@@ -286,18 +352,18 @@ saver:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
-  freq_epochs: 1
+  freq_epochs: null
   freq_steps: 10
   freq_secs: null
 
 recover:
-  mode: auto
+  mode: disabled
   retries: 3
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
   freq_epochs: 1
-  freq_secs: 7200
+  freq_secs: null
   no_save_optim: false
   no_load_optim: false
   freq_steps: 10
@@ -307,7 +373,7 @@ evaluator:
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
   freq_epochs: null
-  freq_steps: null
+  freq_steps: 20
   freq_secs: null
 
 stats_logger:
@@ -316,6 +382,13 @@ stats_logger:
   fileroot: ${cluster.fileroot}
   wandb:
     mode: disabled
+  swanlab:
+    project: g00844519
+    name: opencode_v1.0.5_30b_64k_full_6node_bs64_ppo4
+    # name: opencode_v1.0.5_30b_64k_train_only_dummy_6node_d4t4c1
+    # name: opencode_v1.0.5_30b_64k_train_only_dummy_6node_d1t4c4
+    mode: cloud
+    api_key: MHr2kFFcp5QZLSCPytEeE
 
 perf_tracer:
   enabled: false
