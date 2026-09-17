@@ -988,6 +988,7 @@ class WorkflowExecutor:
         traj: dict[str, Any] | None,
         task_id: int,
         is_eval: bool,
+        diagnostics: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         if traj is None:
             return False, "trajectory is None"
@@ -1100,6 +1101,13 @@ class WorkflowExecutor:
                         record["data_source"] = provenance.get("data_source")
                         record["instance_id"] = provenance.get("instance_id")
                         record["dynamic_filter"] = provenance.get("dynamic_filter")
+                    diagnostics = diagnostics or {}
+                    request_timings = diagnostics.get("request_timings")
+                    if isinstance(request_timings, list) and i < len(request_timings):
+                        record["request_timings"] = request_timings[i]
+                    session_timings = diagnostics.get("session_timings")
+                    if isinstance(session_timings, list) and i < len(session_timings):
+                        record["session_timing"] = session_timings[i]
                     if split["segments"] is not None:
                         record["segments"] = split["segments"]
 
@@ -1238,6 +1246,7 @@ class WorkflowExecutor:
             reason: str | None = None
 
             try:
+                trajectory_diagnostics: dict[str, Any] = {}
                 traj = await pending_task.workflow.arun_episode(
                     self.inference_engine, pending_task.data
                 )
@@ -1281,6 +1290,12 @@ class WorkflowExecutor:
                         trajectory_starts[0] = 1
                         traj["begin_of_trajectory"] = trajectory_starts
 
+                if isinstance(traj, dict):
+                    for key in ("request_timings", "session_timings"):
+                        value = traj.pop(key, None)
+                        if value is not None:
+                            trajectory_diagnostics[key] = value
+
                 assert traj is None or isinstance(traj, dict), traj
 
                 if traj is None:
@@ -1314,7 +1329,10 @@ class WorkflowExecutor:
                 # Dump trajectory to file
                 if self.config.dump_to_file:
                     dump_success, dump_reason = await self._dump_trajectory(
-                        traj, task_id, pending_task.is_eval
+                        traj,
+                        task_id,
+                        pending_task.is_eval,
+                        diagnostics=trajectory_diagnostics,
                     )
                     if not dump_success:
                         self.logger.warning(
