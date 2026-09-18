@@ -244,6 +244,27 @@ class TestLocalSchedulerInitialization:
         assert scheduler.log_dir == log_dir
 
 
+class TestLocalDcmiMonitor:
+    def test_monitor_follows_scheduler_lifecycle(self, tmp_path, monkeypatch):
+        monitor = Mock()
+        monitor_cls = Mock(return_value=monitor)
+        monkeypatch.setattr(
+            "areal.infra.scheduler.local.NodeDcmiJsonlMonitor", monitor_cls
+        )
+        monkeypatch.setattr(
+            "areal.infra.scheduler.local.current_platform.device_control_env_var",
+            "ASCEND_RT_VISIBLE_DEVICES",
+        )
+        monkeypatch.setenv("AREAL_DCMI_MONITOR", "1")
+        monkeypatch.setenv("AREAL_DCMI_MONITOR_INTERVAL_SECONDS", "10")
+        scheduler = create_scheduler(tmp_path)
+
+        monitor_cls.assert_called_once()
+        monitor.start.assert_called_once()
+        scheduler.delete_workers()
+        monitor.stop.assert_called_once()
+
+
 class TestGPUAllocation:
     """Test GPU allocation strategies."""
 
