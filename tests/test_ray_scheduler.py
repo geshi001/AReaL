@@ -57,6 +57,10 @@ def _scheduler(tmp_path, n_gpus_per_node: int = 8) -> RayScheduler:
     scheduler._placement_groups = {}
     scheduler._multi_node_rollout = None
     scheduler._colocated_roles = {}
+    scheduler._dcmi_monitor_enabled = False
+    scheduler._dcmi_monitor_interval_seconds = 10.0
+    scheduler._dcmi_monitor_output_dir = tmp_path / "npu_telemetry"
+    scheduler._dcmi_monitor_actors = {}
     return scheduler
 
 
@@ -185,6 +189,67 @@ def test_ray_scheduler_rejects_cpu_only_cluster(monkeypatch):
 
     with pytest.raises(RuntimeError, match="does not support CPU-only clusters"):
         RayScheduler(experiment_name="test-exp", trial_name="test-trial")
+
+
+class _RemoteMethod:
+    def __init__(self, fn):
+        self.remote = fn
+
+
+class _FakeDcmiActor:
+    def __init__(self, output_path):
+        self.output_path = _RemoteMethod(lambda: output_path)
+        self.stop = _RemoteMethod(lambda: None)
+
+
+def test_dcmi_monitor_is_deduplicated_per_ray_node(tmp_path, monkeypatch):
+    scheduler = _scheduler(tmp_path)
+    scheduler.ray_device_resource = "NPU"
+    scheduler._dcmi_monitor_enabled = True
+    actors = []
+    affinities = []
+
+    def node_affinity(*, node_id, soft):
+        affinities.append((node_id, soft))
+        return (node_id, soft)
+
+    class _ActorFactory:
+        @classmethod
+        def options(cls, **kwargs):
+            assert kwargs["scheduling_strategy"] == ("node-1", False)
+            return cls
+
+        @classmethod
+        def remote(cls, output_path, *args):
+            actor = _FakeDcmiActor(output_path)
+            actors.append(actor)
+            return actor
+
+    monkeypatch.setattr(ray_scheduler, "RayDcmiMonitorActor", _ActorFactory)
+    monkeypatch.setattr(ray_scheduler, "NodeAffinitySchedulingStrategy", node_affinity)
+    monkeypatch.setattr(ray_scheduler.ray, "get", lambda value, timeout=None: value)
+    monkeypatch.setattr(ray_scheduler.ray, "kill", Mock())
+
+    node_infos = [
+        {
+            "host": "10.0.0.1",
+            "node_id": "node-1",
+            "visible_devices": ["0", "1"],
+        },
+        {
+            "host": "10.0.0.1",
+            "node_id": "node-1",
+            "visible_devices": ["2", "3"],
+        },
+    ]
+
+    scheduler._ensure_dcmi_monitors(node_infos)
+    scheduler._ensure_dcmi_monitors(node_infos)
+
+    assert len(actors) == 1
+    assert affinities == [("node-1", False)]
+    scheduler._stop_all_dcmi_monitors()
+    assert scheduler._dcmi_monitor_actors == {}
 
 
 def test_prepare_worker_specs_expands_single_spec(tmp_path):
