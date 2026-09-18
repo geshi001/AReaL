@@ -4,6 +4,7 @@ import asyncio
 import getpass
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -24,6 +25,13 @@ from areal.api.cli_args import (
 )
 from areal.infra.platforms import current_platform
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
+from areal.infra.scheduler.dcmi_monitor import (
+    NodeDcmiJsonlMonitor,
+    dcmi_monitor_enabled,
+    dcmi_monitor_interval,
+    node_output_path,
+    trial_dcmi_monitor_output_dir,
+)
 from areal.infra.scheduler.exceptions import (
     EngineCallError,
     EngineCreationError,
@@ -169,12 +177,34 @@ class LocalScheduler(Scheduler):
         self.health_check_interval = health_check_interval
 
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._dcmi_monitor_enabled = (
+            dcmi_monitor_enabled()
+            and current_platform.device_control_env_var == "ASCEND_RT_VISIBLE_DEVICES"
+        )
+        self._dcmi_monitor_interval_seconds = (
+            dcmi_monitor_interval() if self._dcmi_monitor_enabled else 0.0
+        )
+        self._dcmi_monitor_output_dir: Path | None = None
+        if self._dcmi_monitor_enabled:
+            if not self.fileroot or not self.experiment_name or not self.trial_name:
+                raise ValueError(
+                    "cluster.fileroot, experiment_name, and trial_name are required "
+                    "when the DCMI monitor is enabled"
+                )
+            self._dcmi_monitor_output_dir = trial_dcmi_monitor_output_dir(
+                self.fileroot,
+                self.experiment_name,
+                self.trial_name,
+            )
+        self._dcmi_monitor: NodeDcmiJsonlMonitor | None = None
         self._workers: dict[str, list[WorkerInfo]] = {}
         self._gpu_counter = 0
         self._allocated_ports = set()
 
         # Colocation tracking: colocated roles reuse workers from target role
         self._colocated_roles: dict[str, str] = {}  # colocated_role -> target_role
+
+        self._start_dcmi_monitor()
 
         logger.info(
             f"LocalScheduler initialized with GPU devices: {self.gpu_devices}, "
@@ -199,6 +229,37 @@ class LocalScheduler(Scheduler):
         if cnt is None:
             return [0]
         return list(range(cnt))
+
+    def _start_dcmi_monitor(self) -> None:
+        if not self._dcmi_monitor_enabled:
+            return
+        host_ip = gethostip()
+        node_id = socket.gethostname()
+        try:
+            assert self._dcmi_monitor_output_dir is not None
+            self._dcmi_monitor = NodeDcmiJsonlMonitor(
+                node_output_path(
+                    self._dcmi_monitor_output_dir,
+                    host_ip=host_ip,
+                    node_id=node_id,
+                ),
+                interval_seconds=self._dcmi_monitor_interval_seconds,
+                host_ip=host_ip,
+                node_id=node_id,
+            )
+            self._dcmi_monitor.start()
+        except Exception as exc:  # telemetry must not fail scheduler startup
+            logger.warning("Failed to start local DCMI monitor: %s", exc)
+            self._dcmi_monitor = None
+
+    def _stop_dcmi_monitor(self) -> None:
+        monitor = self._dcmi_monitor
+        self._dcmi_monitor = None
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception as exc:  # telemetry must not fail worker teardown
+                logger.warning("Failed to stop local DCMI monitor: %s", exc)
 
     def _allocate_gpus(self, num_gpus: int) -> list[int]:
         if num_gpus == 0:
@@ -1178,6 +1239,7 @@ class LocalScheduler(Scheduler):
             roles = list(self._workers.keys())
             for r in roles:
                 self.delete_workers(r, reverse_order=reverse_order)
+            self._stop_dcmi_monitor()
             return
 
         # Handle colocated/forked role
