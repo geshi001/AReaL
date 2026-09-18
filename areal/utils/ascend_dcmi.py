@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import threading
+import time
 
 from areal.utils import logging
 
@@ -55,36 +57,69 @@ class DcmiReader:
     def __init__(self, lib: ctypes.CDLL, chips: tuple[tuple[int, int], ...]):
         self._lib = lib
         self.chips = chips
+        self._lock = threading.RLock()
 
     def aicore_utilization(self, card_id: int, device_id: int) -> float | None:
         """AICore utilization (%)."""
-        value = ctypes.c_uint()
-        rc = self._lib.dcmi_get_device_utilization_rate(
-            card_id, device_id, _UTILIZATION_RATE_AICORE, ctypes.byref(value)
-        )
-        return float(value.value) if rc == 0 else None
+        with self._lock:
+            value = ctypes.c_uint()
+            rc = self._lib.dcmi_get_device_utilization_rate(
+                card_id, device_id, _UTILIZATION_RATE_AICORE, ctypes.byref(value)
+            )
+            return float(value.value) if rc == 0 else None
 
     def hbm_mb(self, card_id: int, device_id: int) -> tuple[float, float] | None:
         """HBM ``(used_mb, total_mb)``."""
-        info = _HbmInfo()
-        rc = self._lib.dcmi_get_device_hbm_info(card_id, device_id, ctypes.byref(info))
-        if rc != 0:
-            return None
-        return float(info.memory_usage), float(info.memory_size)
+        with self._lock:
+            info = _HbmInfo()
+            rc = self._lib.dcmi_get_device_hbm_info(
+                card_id, device_id, ctypes.byref(info)
+            )
+            if rc != 0:
+                return None
+            return float(info.memory_usage), float(info.memory_size)
 
     def temperature_celsius(self, card_id: int, device_id: int) -> float | None:
-        value = ctypes.c_int()
-        rc = self._lib.dcmi_get_device_temperature(
-            card_id, device_id, ctypes.byref(value)
-        )
-        return float(value.value) if rc == 0 else None
+        with self._lock:
+            value = ctypes.c_int()
+            rc = self._lib.dcmi_get_device_temperature(
+                card_id, device_id, ctypes.byref(value)
+            )
+            return float(value.value) if rc == 0 else None
 
     def power_watts(self, card_id: int, device_id: int) -> float | None:
-        value = ctypes.c_int()
-        rc = self._lib.dcmi_get_device_power_info(
-            card_id, device_id, ctypes.byref(value)
-        )
-        return float(value.value) / _POWER_SCALE if rc == 0 else None
+        with self._lock:
+            value = ctypes.c_int()
+            rc = self._lib.dcmi_get_device_power_info(
+                card_id, device_id, ctypes.byref(value)
+            )
+            return float(value.value) / _POWER_SCALE if rc == 0 else None
+
+    def snapshot(self) -> list[dict[str, float | int | None]]:
+        """Read one serialized snapshot for every physical chip."""
+        devices = []
+        with self._lock:
+            for card_id, device_id in self.chips:
+                observed_at_ns = time.time_ns()
+                utilization = self.aicore_utilization(card_id, device_id)
+                hbm = self.hbm_mb(card_id, device_id)
+                used_mb, total_mb = hbm if hbm is not None else (None, None)
+                devices.append(
+                    {
+                        "observed_at_ns": observed_at_ns,
+                        "card_id": card_id,
+                        "device_id": device_id,
+                        "aicore_utilization_pct": utilization,
+                        "hbm_used_mb": used_mb,
+                        "hbm_total_mb": total_mb,
+                        "hbm_usage_pct": (
+                            100.0 * used_mb / total_mb
+                            if used_mb is not None and total_mb
+                            else None
+                        ),
+                    }
+                )
+        return devices
 
 
 def _enumerate_chips(lib: ctypes.CDLL) -> tuple[tuple[int, int], ...]:

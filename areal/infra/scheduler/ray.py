@@ -24,7 +24,10 @@ import requests
 from ray.actor import ActorHandle
 from ray.util.client.common import ClientObjectRef
 from ray.util.placement_group import placement_group, remove_placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+from ray.util.scheduling_strategies import (
+    NodeAffinitySchedulingStrategy,
+    PlacementGroupSchedulingStrategy,
+)
 
 from areal.api import Job, Scheduler, Worker
 from areal.api.alloc_mode import ModelAllocation
@@ -35,6 +38,13 @@ from areal.api.cli_args import (
     SchedulingStrategyType,
 )
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
+from areal.infra.scheduler.dcmi_monitor import (
+    NodeDcmiJsonlMonitor,
+    dcmi_monitor_enabled,
+    dcmi_monitor_interval,
+    node_output_path,
+    trial_dcmi_monitor_output_dir,
+)
 from areal.infra.scheduler.exceptions import (
     EngineCallError,
     EngineCreationError,
@@ -463,6 +473,35 @@ class RayWorkerProcessLauncher:
         self.stop_all_processes()
 
 
+@ray.remote(num_cpus=0)
+class RayDcmiMonitorActor:
+    """Own one node-local DCMI monitor independently from role launchers."""
+
+    def __init__(
+        self,
+        output_path: str,
+        interval_seconds: float,
+        host_ip: str,
+        node_id: str,
+    ) -> None:
+        self._monitor = NodeDcmiJsonlMonitor(
+            output_path,
+            interval_seconds=interval_seconds,
+            host_ip=host_ip,
+            node_id=node_id,
+        )
+        self._monitor.start()
+
+    def output_path(self) -> str:
+        return str(self._monitor.output_path)
+
+    def stop(self) -> None:
+        self._monitor.stop()
+
+    def __ray_shutdown__(self) -> None:
+        self.stop()
+
+
 @dataclass
 class RayWorkerInfo:
     """Ray worker information."""
@@ -827,6 +866,25 @@ class RayScheduler(Scheduler):
         self._worker_watches_lock = threading.Lock()
         self.exp_config = exp_config
 
+        self._dcmi_monitor_enabled = (
+            dcmi_monitor_enabled() and self.ray_device_resource == "NPU"
+        )
+        self._dcmi_monitor_interval_seconds = (
+            dcmi_monitor_interval() if self._dcmi_monitor_enabled else 0.0
+        )
+        self._dcmi_monitor_output_dir: Path | None = None
+        if self._dcmi_monitor_enabled:
+            if not self.fileroot:
+                raise ValueError(
+                    "cluster.fileroot is required when the DCMI monitor is enabled"
+                )
+            self._dcmi_monitor_output_dir = trial_dcmi_monitor_output_dir(
+                self.fileroot,
+                self.experiment_name,
+                self.trial_name,
+            )
+        self._dcmi_monitor_actors: dict[str, ActorHandle] = {}
+
         # Internal state
         self._workers: dict[str, list[RayWorkerInfo]] = {}
         self._launchers: dict[
@@ -872,6 +930,71 @@ class RayScheduler(Scheduler):
         )
         log_path.mkdir(parents=True, exist_ok=True)
         return str(log_path / "merged.log")
+
+    def _ensure_dcmi_monitors(
+        self,
+        node_infos: list[dict[str, Any]],
+    ) -> None:
+        if not self._dcmi_monitor_enabled:
+            return
+
+        unique_infos = {str(info["node_id"]): info for info in node_infos}
+        for node_id, info in unique_infos.items():
+            actor = self._dcmi_monitor_actors.get(node_id)
+            if actor is not None:
+                continue
+            host_ip = str(info["host"])
+            assert self._dcmi_monitor_output_dir is not None
+            output_path = node_output_path(
+                self._dcmi_monitor_output_dir,
+                host_ip=host_ip,
+                node_id=node_id,
+            )
+            try:
+                actor = RayDcmiMonitorActor.options(
+                    scheduling_strategy=NodeAffinitySchedulingStrategy(
+                        node_id=node_id,
+                        soft=False,
+                    )
+                ).remote(
+                    str(output_path),
+                    self._dcmi_monitor_interval_seconds,
+                    host_ip,
+                    node_id,
+                )
+                monitor_path = ray.get(actor.output_path.remote(), timeout=30)
+                logger.info(
+                    "Started node DCMI monitor: node=%s output=%s",
+                    host_ip,
+                    monitor_path,
+                )
+            except Exception as exc:  # telemetry must not fail worker launch
+                logger.warning(
+                    "Failed to start DCMI monitor on Ray node %s: %s",
+                    node_id,
+                    exc,
+                )
+                if actor is not None:
+                    try:
+                        ray.kill(actor, no_restart=True)
+                    except Exception:
+                        pass
+                continue
+            self._dcmi_monitor_actors[node_id] = actor
+
+    def _stop_all_dcmi_monitors(self) -> None:
+        actors = list(self._dcmi_monitor_actors.values())
+        self._dcmi_monitor_actors.clear()
+        if actors:
+            try:
+                ray.get([actor.stop.remote() for actor in actors], timeout=10)
+            except Exception as exc:
+                logger.warning("Failed to stop all DCMI monitors cleanly: %s", exc)
+        for actor in actors:
+            try:
+                ray.kill(actor, no_restart=True)
+            except Exception:
+                pass
 
     def _read_log_tail(self, role: str, lines: int = 50) -> str:
         return _read_log_tail(self._log_path_of(role), lines=lines)
@@ -2082,6 +2205,9 @@ class RayScheduler(Scheduler):
                 ),
             )
             self._launchers[role] = [launcher for (_, launcher), _ in ordered]
+            self._ensure_dcmi_monitors(
+                [info for _, info in ordered],
+            )
 
             workers = []
             start_refs = []
@@ -2409,6 +2535,7 @@ class RayScheduler(Scheduler):
             # Then delete actual worker roles
             for r in list(self._workers.keys()):
                 self.delete_workers(r)
+            self._stop_all_dcmi_monitors()
             return
 
         # Deleting an alias only removes its own subscriptions.
