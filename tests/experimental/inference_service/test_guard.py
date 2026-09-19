@@ -125,6 +125,33 @@ class TestAllocPorts:
 
 
 class TestFork:
+    @pytest.mark.parametrize("role", ["rollout", "eval-rollout", "actor", "ref"])
+    @pytest.mark.parametrize("worker_index", [0, 3])
+    @patch(f"{GUARD_APP}.run_with_streaming_logs")
+    def test_fork_writes_instance_log_and_merged_prefix(
+        self, mock_run, client, tmp_path, monkeypatch, role, worker_index
+    ):
+        """Forked heads share the same instance log name as backend workers."""
+        monkeypatch.setattr(guard_module._state, "fileroot", str(tmp_path))
+        monkeypatch.setattr(f"{GUARD_APP}.getpass.getuser", lambda: "test-user")
+        mock_run.return_value = _make_mock_process()
+
+        response = client.post(
+            "/fork",
+            json={
+                "role": role,
+                "worker_index": worker_index,
+                "raw_cmd": ["echo", "hello"],
+            },
+        )
+
+        assert response.status_code == 200
+        _, log_file, merged_log, prefix = mock_run.call_args.args
+        log_dir = tmp_path / "logs" / "test-user" / "test-exp" / "test-trial"
+        assert log_file == log_dir / f"{role}_{worker_index}.log"
+        assert merged_log == log_file.parent / "merged.log"
+        assert prefix == log_file.stem
+
     @patch(f"{GUARD_APP}.run_with_streaming_logs")
     def test_fork_raw_cmd_passes_command_as_is(self, mock_run, client):
         mock_proc = _make_mock_process(pid=55)
