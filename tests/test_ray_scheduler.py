@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import psutil
@@ -252,6 +253,22 @@ def test_dcmi_monitor_is_deduplicated_per_ray_node(tmp_path, monkeypatch):
     assert scheduler._dcmi_monitor_actors == {}
 
 
+def test_read_log_tail_aggregates_worker_logs(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    log_dir = Path(scheduler._log_path_of("rollout")).parent
+    (log_dir / "rollout_0.log").write_text("instance zero\n")
+    (log_dir / "rollout_1.log").write_text("instance one\n")
+    (log_dir / "actor_0.log").write_text("unrelated\n")
+
+    logs = scheduler._read_log_tail("rollout")
+
+    assert "rollout_0.log" in logs
+    assert "instance zero" in logs
+    assert "rollout_1.log" in logs
+    assert "instance one" in logs
+    assert "unrelated" not in logs
+
+
 def test_prepare_worker_specs_expands_single_spec(tmp_path):
     """Test that a single scheduling spec expands to all replicas."""
     scheduler = _scheduler(tmp_path)
@@ -483,6 +500,14 @@ def test_launcher_actor_starts_and_stops_worker_processes(tmp_path, local_ray_cl
         "actor/0": {"exists": True, "returncode": None},
         "actor/1": {"exists": True, "returncode": None},
     }
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not all(
+        (tmp_path / f"actor_{i}.log").exists() for i in range(2)
+    ):
+        time.sleep(0.01)
+    assert (tmp_path / "actor_0.log").exists()
+    assert (tmp_path / "actor_1.log").exists()
+    assert not (tmp_path / "actor.log").exists()
 
     ray.get(launcher.stop_all_processes.remote(), timeout=30)
     stopped = ray.get(
@@ -522,7 +547,14 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
             return None
 
     def fake_run_with_streaming_logs(cmd, log_file, merged_log, role, *, env, owner_fd):
-        captured.update(cmd=cmd, env=env, owner_fd=owner_fd)
+        captured.update(
+            cmd=cmd,
+            env=env,
+            owner_fd=owner_fd,
+            log_file=log_file,
+            merged_log=merged_log,
+            role=role,
+        )
         return FakeProcess()
 
     monkeypatch.setattr(
@@ -562,6 +594,9 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
     assert captured["env"]["ACTOR_ONLY"] == "1"
     assert captured["env"]["ROLLOUT_ONLY"] == "1"
     assert captured["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    assert captured["log_file"] == tmp_path / "rollout_0.log"
+    assert captured["merged_log"] == str(tmp_path / "merged.log")
+    assert captured["role"] == "rollout_0"
     assert launcher_env["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
 
 

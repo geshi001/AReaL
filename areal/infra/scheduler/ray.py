@@ -100,6 +100,12 @@ def _read_log_tail(log_file: str, lines: int = 50) -> str:
         return f"[Could not read log file: {e}]"
 
 
+def _worker_log_path(role_log_file: str, worker_id: str) -> Path:
+    """Map ``rollout/0`` to a sibling ``rollout_0.log`` file."""
+    role_log = Path(role_log_file)
+    return role_log.with_name(f"{worker_id.replace('/', '_')}{role_log.suffix}")
+
+
 class RayBackendWorkerProcessManager:
     def __init__(
         self,
@@ -158,11 +164,13 @@ class RayBackendWorkerProcessManager:
 
         if self.visible_devices:
             env[self.device_control_env_var] = ",".join(self.visible_devices)
+        worker_id = group_key[0]
+        log_file = _worker_log_path(self.log_file, worker_id)
         process = run_with_streaming_logs(
             cmd,
-            self.log_file,
+            log_file,
             self.merged_log,
-            self.role,
+            log_file.stem,
             env=env,
             owner_fd=self.owner_fd,
         )
@@ -170,7 +178,7 @@ class RayBackendWorkerProcessManager:
         if process.poll() is not None:
             raise RuntimeError(
                 f"{backend} server node {server_args.get('node_rank')} exited "
-                f"immediately with code {process.returncode}\n{_read_log_tail(self.log_file)}"
+                f"immediately with code {process.returncode}\n{_read_log_tail(log_file)}"
             )
         self.backend_worker_processes[process_key] = process
         return {"host": self.host, "pid": process.pid, "key": process_key}
@@ -314,12 +322,15 @@ class RayWorkerProcessLauncher:
         started = []
         try:
             for worker in workers:
+                log_file = _worker_log_path(self.log_file, worker["worker_id"])
+                worker["log_file"] = log_file
                 logger.info(
-                    "Starting Ray worker %s on %s devices=%s ports=%s: %s",
+                    "Starting Ray worker %s on %s devices=%s ports=%s log=%s: %s",
                     worker["worker_id"],
                     self.host,
                     worker["gpu_devices"],
                     "auto",
+                    log_file,
                     " ".join(worker["cmd"]),
                 )
                 status_fd = None
@@ -329,9 +340,9 @@ class RayWorkerProcessLauncher:
                     status_fd = status_file.fileno()
                 worker["process"] = run_with_streaming_logs(
                     worker["cmd"],
-                    self.log_file,
+                    log_file,
                     self.merged_log,
-                    worker["role"],
+                    log_file.stem,
                     env=worker["env"],
                     owner_fd=self._owner_fd,
                     status_fd=status_fd,
@@ -349,9 +360,12 @@ class RayWorkerProcessLauncher:
                     f"{worker['worker_id']}={worker['process'].returncode}"
                     for worker in failures
                 )
+                failed_logs = "\n".join(
+                    f"== {worker['worker_id']} ==\n{_read_log_tail(worker['log_file'])}"
+                    for worker in failures
+                )
                 raise RuntimeError(
-                    f"Workers exited immediately: {failed_workers}\n"
-                    f"{_read_log_tail(self.log_file)}"
+                    f"Workers exited immediately: {failed_workers}\n{failed_logs}"
                 )
 
             for worker in started:
@@ -997,7 +1011,19 @@ class RayScheduler(Scheduler):
                 pass
 
     def _read_log_tail(self, role: str, lines: int = 50) -> str:
-        return _read_log_tail(self._log_path_of(role), lines=lines)
+        role_log = Path(self._log_path_of(role))
+        prefix = f"{role}_"
+        instance_logs = sorted(
+            path
+            for path in role_log.parent.glob(f"{prefix}*.log")
+            if path.stem.removeprefix(prefix).isdigit()
+        )
+        if not instance_logs:
+            return _read_log_tail(str(role_log), lines=lines)
+        return "\n".join(
+            f"== {path.name} ==\n{_read_log_tail(str(path), lines=lines)}"
+            for path in instance_logs
+        )
 
     def _find_worker_by_id(self, worker_id: str) -> RayWorkerInfo | None:
         """Find worker by ID across all roles."""
