@@ -290,7 +290,7 @@ def create_app(state: GuardState) -> Flask:
                 / (s.trial_name or "default")
             )
             log_dir.mkdir(parents=True, exist_ok=True)
-            log_file = log_dir / f"{role}.log"
+            log_file = log_dir / f"{role}_{worker_index}.log"
             merged_log = log_dir / "merged.log"
 
             logger.info(f"Forked worker logs will be written to: {log_file}")
@@ -302,7 +302,7 @@ def create_app(state: GuardState) -> Flask:
                 cmd,
                 log_file,
                 merged_log,
-                role,
+                log_file.stem,
                 env=child_env,
             )
 
