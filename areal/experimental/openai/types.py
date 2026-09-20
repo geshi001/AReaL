@@ -82,6 +82,10 @@ class InteractionWithTokenLogpReward:
     # score_centering_top_k from the engine config; caps k_dim in to_tensor_dict().  0 = SC off.
     score_centering_top_k: int = 0
 
+    # Request-scoped telemetry state. Kept only in the live proxy cache so
+    # behavior metrics can distinguish declared tools from malformed names.
+    declared_tool_names: frozenset[str] = field(default_factory=frozenset)
+
     # Vision payload for VLM training. ``mm_token_type_ids`` covers the prompt
     # only (it is extended with zeros over the output at tensor-dict time);
     # ``multi_modal_input`` holds a single dict for the whole sequence, matching
