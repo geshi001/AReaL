@@ -116,6 +116,7 @@ class OpenAIProxyClient:
         self.session_id: str | None = None
         self._final_reward_failed = False
         self._session_api_key: str | None = None
+        self.behaviour_metrics: dict[str, Any] = {}
 
     @property
     def session_api_key(self) -> str:
@@ -212,6 +213,7 @@ class OpenAIProxyClient:
             resp.raise_for_status()
             data = await resp.json()
 
+        self.behaviour_metrics = data["behaviour_metrics"]
         # Drain the finished session but never train on a rejected final score.
         if self._final_reward_failed:
             return {}
