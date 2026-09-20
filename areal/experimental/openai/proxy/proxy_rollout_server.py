@@ -1474,6 +1474,7 @@ async def export_trajectories(
         discount=request.discount,
         style=request.style,
     )
+    behaviour_metrics = session_data.completions.behaviour_metrics()
 
     # Grouped inline/subproc sessions export only multimodal tensor references.
     # The workflow fetches each unique tensor once through the group endpoint.
@@ -1497,6 +1498,7 @@ async def export_trajectories(
     )
     return ExportTrajectoriesResponse(
         interactions=serialized,
+        behaviour_metrics=behaviour_metrics,
         tensor_reference_group_id=tensor_reference_group_id,
     )
 
