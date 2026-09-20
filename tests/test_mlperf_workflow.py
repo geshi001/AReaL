@@ -81,6 +81,7 @@ def make_proxy(monkeypatch):
                 self.session_api_key = f"key-{self.sample_index}"
                 self.closed = False
                 self.exported = False
+                self.behaviour_metrics = {"n_turns": 0}
                 sessions.append(self)
 
             async def __aenter__(self):
