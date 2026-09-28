@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Best-effort, node-level Ascend telemetry for single-controller jobs."""
+"""Node-level Ascend telemetry for scheduler-managed jobs."""
 
 from __future__ import annotations
 
@@ -120,6 +120,8 @@ class NodeDcmiJsonlMonitor:
         self.hostname = hostname or socket.gethostname()
         self._reader = reader
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._startup_error: BaseException | None = None
         self._thread: threading.Thread | None = None
         self._last_warning_at = float("-inf")
 
@@ -131,6 +133,8 @@ class NodeDcmiJsonlMonitor:
         if self.is_alive:
             return
         self._stop_event.clear()
+        self._ready_event.clear()
+        self._startup_error = None
         self._thread = threading.Thread(
             target=self._run,
             name=f"dcmi-monitor-{_safe_component(self.host_ip)}",
@@ -146,6 +150,24 @@ class NodeDcmiJsonlMonitor:
             if thread.is_alive():
                 self._warn("DCMI monitor thread did not stop within %.1fs", timeout)
         self._thread = None
+
+    def wait_until_ready(self, timeout: float | None = None) -> None:
+        """Wait until the first telemetry record is written successfully."""
+        if not self._ready_event.wait(timeout):
+            raise TimeoutError(
+                f"DCMI monitor on {self.host_ip} did not become ready within {timeout}s"
+            )
+        if self._startup_error is not None:
+            raise RuntimeError(
+                f"DCMI monitor on {self.host_ip} failed during startup: "
+                f"{self._startup_error}"
+            ) from self._startup_error
+        if not self.is_alive:
+            raise RuntimeError(f"DCMI monitor on {self.host_ip} stopped during startup")
+
+    def _fail_startup(self, error: BaseException) -> None:
+        self._startup_error = error
+        self._ready_event.set()
 
     def _warn(self, message: str, *args: Any) -> None:
         now = time.monotonic()
@@ -170,12 +192,16 @@ class NodeDcmiJsonlMonitor:
         }
 
     def _run(self) -> None:
-        reader = self._reader or get_reader()
+        try:
+            reader = self._reader or get_reader()
+        except Exception as exc:  # noqa: BLE001 - surfaced through readiness handshake
+            self._warn("Failed to initialize DCMI on node %s: %s", self.host_ip, exc)
+            self._fail_startup(exc)
+            return
         if reader is None:
-            self._warn(
-                "DCMI is unavailable on node %s; node telemetry is disabled",
-                self.host_ip,
-            )
+            error = RuntimeError(f"DCMI is unavailable on node {self.host_ip}")
+            self._warn("%s; node telemetry is disabled", error)
+            self._fail_startup(error)
             return
 
         try:
@@ -186,6 +212,7 @@ class NodeDcmiJsonlMonitor:
                 self.output_path.parent,
                 exc,
             )
+            self._fail_startup(exc)
             return
 
         logger.info(
@@ -201,12 +228,17 @@ class NodeDcmiJsonlMonitor:
                 with self.output_path.open("a", encoding="utf-8") as output:
                     output.write(json.dumps(record, separators=(",", ":")))
                     output.write("\n")
-            except Exception as exc:  # noqa: BLE001 - telemetry is best effort
+            except Exception as exc:  # noqa: BLE001 - runtime sampling may recover
                 self._warn(
                     "Failed to sample or write DCMI telemetry on %s: %s",
                     self.host_ip,
                     exc,
                 )
+                if not self._ready_event.is_set():
+                    self._fail_startup(exc)
+                    return
+            else:
+                self._ready_event.set()
 
             remaining = self.interval_seconds - (time.monotonic() - tick_started)
             self._stop_event.wait(max(0.0, remaining))
