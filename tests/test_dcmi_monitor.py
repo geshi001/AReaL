@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-import time
+
+import pytest
 
 from areal.infra.scheduler.dcmi_monitor import (
     NodeDcmiJsonlMonitor,
@@ -24,6 +25,11 @@ class _FakeReader:
                 "hbm_usage_pct": 25.0,
             }
         ]
+
+
+class _FailingReader:
+    def snapshot(self):
+        raise RuntimeError("DCMI read failed")
 
 
 def test_node_output_path_is_stable_and_safe(tmp_path):
@@ -63,9 +69,7 @@ def test_monitor_writes_one_node_snapshot_per_line(tmp_path):
     )
 
     monitor.start()
-    deadline = time.monotonic() + 2.0
-    while not output.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
+    monitor.wait_until_ready(timeout=2.0)
     monitor.stop()
 
     record = json.loads(output.read_text().splitlines()[0])
@@ -75,3 +79,35 @@ def test_monitor_writes_one_node_snapshot_per_line(tmp_path):
     assert record["node_id"] == "node-1"
     assert record["devices"][0]["aicore_utilization_pct"] == 42.0
     assert record["devices"][0]["hbm_used_mb"] == 16384.0
+
+
+def test_monitor_readiness_fails_when_dcmi_is_unavailable(tmp_path, monkeypatch):
+    """Report unavailable DCMI as a startup failure instead of false readiness."""
+    monkeypatch.setattr("areal.infra.scheduler.dcmi_monitor.get_reader", lambda: None)
+    monitor = NodeDcmiJsonlMonitor(
+        tmp_path / "node.jsonl",
+        interval_seconds=2.0,
+        host_ip="10.0.0.1",
+        node_id="node-1",
+    )
+
+    monitor.start()
+    with pytest.raises(RuntimeError, match="DCMI is unavailable"):
+        monitor.wait_until_ready(timeout=2.0)
+    monitor.stop()
+
+
+def test_monitor_readiness_requires_first_successful_sample(tmp_path):
+    """Surface an initial sample failure through the readiness handshake."""
+    monitor = NodeDcmiJsonlMonitor(
+        tmp_path / "node.jsonl",
+        interval_seconds=2.0,
+        host_ip="10.0.0.1",
+        node_id="node-1",
+        reader=_FailingReader(),
+    )
+
+    monitor.start()
+    with pytest.raises(RuntimeError, match="DCMI read failed"):
+        monitor.wait_until_ready(timeout=2.0)
+    monitor.stop()
