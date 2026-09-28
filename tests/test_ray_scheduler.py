@@ -201,6 +201,7 @@ class _RemoteMethod:
 class _FakeDcmiActor:
     def __init__(self, output_path):
         self.output_path = _RemoteMethod(lambda: output_path)
+        self.wait_until_ready = _RemoteMethod(lambda timeout: output_path)
         self.stop = _RemoteMethod(lambda: None)
 
 
@@ -251,6 +252,171 @@ def test_dcmi_monitor_is_deduplicated_per_ray_node(tmp_path, monkeypatch):
     assert len(actors) == 1
     assert affinities == [("node-1", False)]
     scheduler._stop_all_dcmi_monitors()
+    assert scheduler._dcmi_monitor_actors == {}
+
+
+def test_dcmi_monitor_retries_failed_node_after_interval(tmp_path, monkeypatch):
+    """Retry a failed node after 30 seconds and retain the successful actor."""
+    scheduler = _scheduler(tmp_path)
+    scheduler.ray_device_resource = "NPU"
+    scheduler._dcmi_monitor_enabled = True
+    actors = []
+    get_calls = []
+    sleeps = []
+    now = 0.0
+
+    class _ActorFactory:
+        @classmethod
+        def options(cls, **kwargs):
+            return cls
+
+        @classmethod
+        def remote(cls, output_path, *args):
+            actor = _FakeDcmiActor(output_path)
+            actors.append(actor)
+            return actor
+
+    def fake_get(value, timeout=None):
+        get_calls.append((value, timeout))
+        if len(get_calls) == 1:
+            raise TimeoutError("monitor actor not ready")
+        return value
+
+    def fake_sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    kill = Mock()
+    monkeypatch.setattr(ray_scheduler, "RayDcmiMonitorActor", _ActorFactory)
+    monkeypatch.setattr(
+        ray_scheduler, "NodeAffinitySchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", fake_get)
+    monkeypatch.setattr(ray_scheduler.ray, "kill", kill)
+    monkeypatch.setattr(ray_scheduler.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ray_scheduler.time, "sleep", fake_sleep)
+
+    scheduler._ensure_dcmi_monitors(
+        [{"host": "10.0.0.1", "node_id": "node-1", "visible_devices": ["0"]}]
+    )
+
+    assert len(actors) == 2
+    assert [timeout for _, timeout in get_calls] == [30.0, 30.0]
+    assert sleeps == [30.0]
+    kill.assert_called_once_with(actors[0], no_restart=True)
+    assert scheduler._dcmi_monitor_actors == {"node-1": actors[1]}
+
+
+def test_dcmi_monitor_timeout_retries_without_extra_delay(tmp_path, monkeypatch):
+    """Start the next attempt immediately after a full 30-second timeout."""
+    scheduler = _scheduler(tmp_path)
+    scheduler.ray_device_resource = "NPU"
+    scheduler._dcmi_monitor_enabled = True
+    actors = []
+    sleeps = []
+    now = 0.0
+    get_calls = 0
+
+    class _ActorFactory:
+        @classmethod
+        def options(cls, **kwargs):
+            return cls
+
+        @classmethod
+        def remote(cls, output_path, *args):
+            actor = _FakeDcmiActor(output_path)
+            actors.append(actor)
+            return actor
+
+    def fake_get(value, timeout=None):
+        nonlocal get_calls, now
+        get_calls += 1
+        if get_calls == 1:
+            now += timeout
+            raise TimeoutError("monitor actor not ready")
+        return value
+
+    def fake_sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(ray_scheduler, "RayDcmiMonitorActor", _ActorFactory)
+    monkeypatch.setattr(
+        ray_scheduler, "NodeAffinitySchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", fake_get)
+    monkeypatch.setattr(ray_scheduler.ray, "kill", Mock())
+    monkeypatch.setattr(ray_scheduler.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ray_scheduler.time, "sleep", fake_sleep)
+
+    scheduler._ensure_dcmi_monitors(
+        [{"host": "10.0.0.1", "node_id": "node-1", "visible_devices": ["0"]}]
+    )
+
+    assert len(actors) == 2
+    assert now == 30.0
+    assert sleeps == []
+
+
+def test_dcmi_monitor_failure_aborts_after_global_deadline(tmp_path, monkeypatch):
+    """Require all nodes and clean up monitors when the deadline expires."""
+    scheduler = _scheduler(tmp_path)
+    scheduler.ray_device_resource = "NPU"
+    scheduler._dcmi_monitor_enabled = True
+    actors = []
+    sleeps = []
+    now = 0.0
+
+    class _ActorFactory:
+        @classmethod
+        def options(cls, **kwargs):
+            return cls
+
+        @classmethod
+        def remote(cls, output_path, *args):
+            actor = _FakeDcmiActor(output_path)
+            actors.append(actor)
+            return actor
+
+    def fake_get(value, timeout=None):
+        if isinstance(value, list):
+            return value
+        if "10.0.0.2" in value:
+            raise TimeoutError("monitor actor not ready")
+        return value
+
+    def fake_sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    kill = Mock()
+    monkeypatch.setattr(ray_scheduler, "RayDcmiMonitorActor", _ActorFactory)
+    monkeypatch.setattr(
+        ray_scheduler, "NodeAffinitySchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", fake_get)
+    monkeypatch.setattr(ray_scheduler.ray, "kill", kill)
+    monkeypatch.setattr(ray_scheduler.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ray_scheduler.time, "sleep", fake_sleep)
+    monkeypatch.setattr(ray_scheduler, "_DCMI_MONITOR_RETRY_DEADLINE_SECONDS", 60.0)
+
+    node_infos = [
+        {"host": "10.0.0.1", "node_id": "node-1", "visible_devices": ["0"]},
+        {"host": "10.0.0.2", "node_id": "node-2", "visible_devices": ["0"]},
+    ]
+    with pytest.raises(
+        RuntimeError,
+        match=r"not all DCMI monitors started within 60s.*10\.0\.0\.2",
+    ):
+        scheduler._ensure_dcmi_monitors(node_infos)
+
+    assert sleeps == [30.0, 30.0]
+    assert now == 60.0
+    assert len(actors) == 3
+    assert kill.call_count == 3
     assert scheduler._dcmi_monitor_actors == {}
 
 
