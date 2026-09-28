@@ -80,6 +80,10 @@ DEVICE_CONTROL_ENV_VARS = {
     "NPU": "ASCEND_RT_VISIBLE_DEVICES",
 }
 
+_DCMI_MONITOR_START_TIMEOUT_SECONDS = 30.0
+_DCMI_MONITOR_RETRY_INTERVAL_SECONDS = 30.0
+_DCMI_MONITOR_RETRY_DEADLINE_SECONDS = 5 * 60.0
+
 
 def _read_log_tail(log_file: str, lines: int = 50) -> str:
     try:
@@ -452,7 +456,7 @@ class RayWorkerProcessLauncher:
 
 @ray.remote(num_cpus=0)
 class RayDcmiMonitorActor:
-    """Own one node-local DCMI monitor independently from role launchers."""
+    """Own one required node-local DCMI monitor independently from launchers."""
 
     def __init__(
         self,
@@ -471,6 +475,10 @@ class RayDcmiMonitorActor:
 
     def output_path(self) -> str:
         return str(self._monitor.output_path)
+
+    def wait_until_ready(self, timeout_seconds: float) -> str:
+        self._monitor.wait_until_ready(timeout_seconds)
+        return self.output_path()
 
     def stop(self) -> None:
         self._monitor.stop()
@@ -813,48 +821,132 @@ class RayScheduler(Scheduler):
             return
 
         unique_infos = {str(info["node_id"]): info for info in node_infos}
-        for node_id, info in unique_infos.items():
-            actor = self._dcmi_monitor_actors.get(node_id)
-            if actor is not None:
-                continue
-            host_ip = str(info["host"])
-            assert self._dcmi_monitor_output_dir is not None
-            output_path = node_output_path(
-                self._dcmi_monitor_output_dir,
-                host_ip=host_ip,
-                node_id=node_id,
+        pending = {
+            node_id: info
+            for node_id, info in unique_infos.items()
+            if node_id not in self._dcmi_monitor_actors
+        }
+        if not pending:
+            return
+
+        deadline = time.monotonic() + _DCMI_MONITOR_RETRY_DEADLINE_SECONDS
+        last_errors: dict[str, str] = {}
+        attempt_number = 0
+        while pending:
+            round_started = time.monotonic()
+            if round_started >= deadline:
+                break
+            attempt_number += 1
+            round_deadline = min(
+                deadline, round_started + _DCMI_MONITOR_START_TIMEOUT_SECONDS
             )
-            try:
-                actor = RayDcmiMonitorActor.options(
-                    scheduling_strategy=NodeAffinitySchedulingStrategy(
-                        node_id=node_id,
-                        soft=False,
-                    )
-                ).remote(
-                    str(output_path),
-                    self._dcmi_monitor_interval_seconds,
-                    host_ip,
-                    node_id,
+            attempts: dict[str, tuple[ActorHandle, Any, str]] = {}
+            for node_id, info in list(pending.items()):
+                host_ip = str(info["host"])
+                assert self._dcmi_monitor_output_dir is not None
+                output_path = node_output_path(
+                    self._dcmi_monitor_output_dir,
+                    host_ip=host_ip,
+                    node_id=node_id,
                 )
-                monitor_path = ray.get(actor.output_path.remote(), timeout=30)
+                actor: ActorHandle | None = None
+                try:
+                    actor = RayDcmiMonitorActor.options(
+                        scheduling_strategy=NodeAffinitySchedulingStrategy(
+                            node_id=node_id,
+                            soft=False,
+                        )
+                    ).remote(
+                        str(output_path),
+                        self._dcmi_monitor_interval_seconds,
+                        host_ip,
+                        node_id,
+                    )
+                    ready_ref = actor.wait_until_ready.remote(
+                        max(0.0, round_deadline - round_started)
+                    )
+                except Exception as exc:
+                    last_errors[node_id] = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "DCMI monitor startup attempt %d failed on Ray node "
+                        "%s (%s): %s",
+                        attempt_number,
+                        node_id,
+                        host_ip,
+                        exc,
+                    )
+                    if actor is not None:
+                        try:
+                            ray.kill(actor, no_restart=True)
+                        except Exception:
+                            pass
+                    continue
+                attempts[node_id] = (actor, ready_ref, host_ip)
+
+            for node_id, (actor, ready_ref, host_ip) in attempts.items():
+                try:
+                    monitor_path = ray.get(
+                        ready_ref,
+                        timeout=max(0.0, round_deadline - time.monotonic()),
+                    )
+                except Exception as exc:
+                    last_errors[node_id] = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "DCMI monitor startup attempt %d failed on Ray node "
+                        "%s (%s): %s",
+                        attempt_number,
+                        node_id,
+                        host_ip,
+                        exc,
+                    )
+                    try:
+                        ray.kill(actor, no_restart=True)
+                    except Exception:
+                        pass
+                    continue
+
+                self._dcmi_monitor_actors[node_id] = actor
+                del pending[node_id]
+                last_errors.pop(node_id, None)
                 logger.info(
                     "Started node DCMI monitor: node=%s output=%s",
                     host_ip,
                     monitor_path,
                 )
-            except Exception as exc:  # telemetry must not fail worker launch
-                logger.warning(
-                    "Failed to start DCMI monitor on Ray node %s: %s",
-                    node_id,
-                    exc,
-                )
-                if actor is not None:
-                    try:
-                        ray.kill(actor, no_restart=True)
-                    except Exception:
-                        pass
-                continue
-            self._dcmi_monitor_actors[node_id] = actor
+
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            next_attempt_at = min(
+                deadline,
+                round_started + _DCMI_MONITOR_RETRY_INTERVAL_SECONDS,
+            )
+            delay = max(0.0, next_attempt_at - time.monotonic())
+            missing_hosts = ", ".join(
+                sorted(str(info["host"]) for info in pending.values())
+            )
+            logger.warning(
+                "NPU telemetry requires every node; retrying DCMI monitors for "
+                "%s in %.1fs (%.1fs remaining)",
+                missing_hosts,
+                delay,
+                remaining,
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+        failures = "; ".join(
+            f"{info['host']} ({node_id}): "
+            f"{last_errors.get(node_id, 'startup deadline expired')}"
+            for node_id, info in pending.items()
+        )
+        self._stop_all_dcmi_monitors()
+        raise RuntimeError(
+            "NPU telemetry monitoring is enabled, but not all DCMI monitors "
+            f"started within {_DCMI_MONITOR_RETRY_DEADLINE_SECONDS:.0f}s: {failures}"
+        )
 
     def _stop_all_dcmi_monitors(self) -> None:
         actors = list(self._dcmi_monitor_actors.values())
