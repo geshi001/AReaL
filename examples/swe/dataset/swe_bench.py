@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import zlib
 from typing import Any
 
@@ -25,6 +26,16 @@ _IMAGE_REGISTRY = os.getenv(
 _IMAGE_ARCH = os.getenv("SWE_BENCH_IMAGE_ARCH", "x86_64")
 _IMAGE_TAG = os.getenv("SWE_BENCH_IMAGE_TAG", "latest")
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$", re.MULTILINE)
+_REPO_TEST_COMMANDS = {
+    "astropy/astropy": "pytest -rA",
+    "django/django": (
+        "./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1"
+    ),
+    "sympy/sympy": (
+        "PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' "
+        "bin/test -C --verbose"
+    ),
+}
 
 _EVAL_SETUP_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -228,6 +239,81 @@ def _is_test_cmd_row(item: dict[str, Any]) -> bool:
     )
 
 
+def _swebench_ma_task(item: dict[str, Any]) -> dict[str, Any]:
+    extra_info = item.get("extra_info")
+    if not isinstance(extra_info, dict):
+        return {}
+    tools_kwargs = extra_info.get("tools_kwargs")
+    if not isinstance(tools_kwargs, dict):
+        return {}
+    task = tools_kwargs.get("task")
+    if not isinstance(task, dict) or task.get("name") != "swe_bench":
+        return {}
+    return task
+
+
+def _parse_test_selectors(raw: Any, field_name: str) -> list[str]:
+    selectors = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(selectors, list):
+        raise TypeError(f"Expected {field_name} as a JSON list or list")
+    return [str(selector) for selector in selectors if str(selector)]
+
+
+def _test_patch_directives(repo: str, test_patch: str) -> list[str]:
+    modified, new = _split_patch_files(test_patch)
+    directives = list(dict.fromkeys([*modified, *new]))
+    if repo == "django/django":
+        directives = [
+            path.removesuffix(".py").removeprefix("tests/").replace("/", ".")
+            for path in directives
+        ]
+    return directives
+
+
+def _promote_swebench_ma_task(item: dict[str, Any]) -> bool:
+    """Promote the ModelArts nested SWE-bench task into grading fields."""
+    task = _swebench_ma_task(item)
+    metadata = task.get("metadata") if task else None
+    if not isinstance(metadata, dict):
+        return False
+
+    repo = str(metadata.get("repo") or "")
+    test_command = _REPO_TEST_COMMANDS.get(repo)
+    if not test_command:
+        raise ValueError(f"Unsupported SWE-bench MA repository: {repo or '<missing>'}")
+    test_patch = str(metadata.get("test_patch") or "")
+    if repo == "astropy/astropy":
+        directives = list(
+            dict.fromkeys(
+                _parse_test_selectors(metadata.get("FAIL_TO_PASS"), "FAIL_TO_PASS")
+                + _parse_test_selectors(metadata.get("PASS_TO_PASS"), "PASS_TO_PASS")
+            )
+        )
+    else:
+        directives = _test_patch_directives(repo, test_patch)
+    if not directives:
+        raise ValueError("SWE-bench MA row has no test directives")
+
+    instance_id = metadata.get("instance_id")
+    promoted = {
+        "instance_id": instance_id,
+        "problem_statement": metadata.get("problem_statement"),
+        "repo": repo,
+        "base_commit": metadata.get("base_commit"),
+        "patch": metadata.get("patch"),
+        "test_patch": test_patch,
+        "FAIL_TO_PASS": metadata.get("FAIL_TO_PASS"),
+        "PASS_TO_PASS": metadata.get("PASS_TO_PASS"),
+        "test_cmd": f"{test_command} {shlex.join(directives)}",
+        "image": _build_image(instance_id),
+        "workdir": "/testbed",
+    }
+    for key, value in promoted.items():
+        if item.get(key) is None:
+            item[key] = value
+    return True
+
+
 def _promote_nested_instance(item: dict[str, Any]) -> bool:
     """Promote task fields from ``extra_info.instance`` when present."""
     extra_info = item.get("extra_info")
@@ -300,6 +386,7 @@ def matches(item: dict[str, Any]) -> bool:
         or instance.get("eval_script")
         or _is_test_cmd_row(item)
         or _is_test_cmd_row(instance)
+        or bool(_swebench_ma_task(item))
     )
 
 
@@ -307,6 +394,7 @@ def normalize(item: dict[str, Any]) -> NormalizedRecord:
     """Normalize one SWE-bench row into the shared task protocol."""
     row = dict(item)
     nested = _promote_nested_instance(row)
+    nested = _promote_swebench_ma_task(row) or nested
     generated = not bool(row.get("eval_script"))
     eval_setup_script = ""
     if generated and _is_test_cmd_row(row):
