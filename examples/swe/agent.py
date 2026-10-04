@@ -303,7 +303,7 @@ class SWEAgentWorkflow:
 
         result_dir = os.getenv("LOG_DIR", "./logs")
         try:
-            reward, _ = await run_agent_with_reward(
+            reward, stats = await run_agent_with_reward(
                 data,
                 agent_type=agent_type,
                 agent_config=config_name,
@@ -332,4 +332,9 @@ class SWEAgentWorkflow:
             )
             return 0.0
 
+        if stats.get("exit_code") == "aenv_init_fail":
+            raise RuntimeError(
+                f"{sandbox_backend} sandbox initialization failed for "
+                f"{data.get('instance_id', 'unknown')}; reject the rollout"
+            )
         return float(reward)
