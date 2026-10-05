@@ -434,7 +434,7 @@ def test_get_swe_dataset_r2e_gym_normalizes_and_prunes_source_payload(tmp_path):
     record = dataset[0]
 
     assert record["dataset_id"] == "r2e_gym"
-    assert record["instance_id"] == "repo_final"
+    assert record["instance_id"] == "repo__1234567890ab"
     assert record["problem_statement"] == "Fix the R2E issue."
     assert record["image"] == row["extra_info"]["image"]
     assert record["workdir"] == "/testbed"
