@@ -25,6 +25,7 @@ def test_init_rollout_starts_v1_proxy(monkeypatch):
         rollout=SimpleNamespace(
             backend="sglang:d1t2p1",
             return_routed_experts=False,
+            pd=None,
         ),
         sglang=SimpleNamespace(),
     )

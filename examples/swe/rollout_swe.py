@@ -12,6 +12,7 @@ from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import SGLangConfig, load_expr_config, vLLMConfig
 from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.infra import LocalScheduler, RayScheduler, RolloutController, SlurmScheduler
+from areal.infra.pd import build_pd_server_args, rollout_backend, validate_pd
 from areal.utils import logging, seeding
 from areal.utils.data import get_batch_size
 from areal.utils.dataloader import create_dataloader
@@ -115,7 +116,10 @@ def _configure_rollout_only(config):
 
 
 def _init_rollout(config, scheduler):
-    rollout_alloc = ModelAllocation.from_str(config.rollout.backend, name="rollout")
+    validate_pd(config, training=False)
+    rollout_alloc = ModelAllocation.from_str(
+        rollout_backend(config.rollout), name="rollout"
+    )
     if config.rollout.return_routed_experts and config.rollout._version != "v1":
         raise ValueError(
             "Routed-expert capture currently supports only the V1 rollout controller."
@@ -146,7 +150,12 @@ def _init_rollout(config, scheduler):
         )
 
     rollout = engine_cls.as_controller(config.rollout, scheduler)
-    rollout.initialize(role="rollout", server_args=server_args)
+    init_kwargs = {"role": "rollout", "server_args": server_args}
+    if config.rollout.pd is not None:
+        # Rollout-only loads the immutable checkpoint independently in both pools.
+        config.rollout.initial_weight_source = "checkpoint"
+        init_kwargs["pd_server_args"] = build_pd_server_args(config)
+    rollout.initialize(**init_kwargs)
 
     # V1 agent workflows need colocated proxy workers. V2 starts its gateway stack
     # as part of controller initialization.

@@ -1,4 +1,4 @@
-experiment_name: qwen36_27b_gspo_npu
+experiment_name: qwen36_27b_gspo_npu_external
 trial_name: trial0
 
 seed: 42
@@ -12,6 +12,8 @@ cluster:
   n_nodes: 8
   n_gpus_per_node: 16
   fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-training-gspo-v1.0.6-8node
+  # fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-dummy
+  # fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-dummy-vocab
   name_resolve:
     type: nfs
     nfs_record_root: /data/efs_25/g00844519/areal_fileroots/name_resolve-qwen36-27b-gspo
@@ -23,10 +25,10 @@ gconfig:
   n_samples: 8
   min_new_tokens: 0
   max_new_tokens: 8192
-  max_tokens: 65536
+  max_tokens: 131072
   greedy: false
   temperature: 1.0
-  top_p: 0.95
+  top_p: 1.0
   top_k: -1
 
 eval_gconfig:
@@ -48,11 +50,13 @@ rollout:
       mem: 32
       cmd: python3 -m areal.infra.rpc.rpc_server
       env_vars:
+        LOGURU_LEVEL: "WARNING"
         AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
         NCCL_TIMEOUT: 600
         PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6"
         SWE_SANDBOX_BACKEND: "e2b"
+        AWEAGENT_E2B_BOOT_RETRIES: "5"
         SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent"
         AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent"
         SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
@@ -127,6 +131,12 @@ actor:
     bridge_type: megatron-bridge
     use_bridge_for_update_weights: true
     enable_mtp: false
+    pipeline_model_parallel_layout: "Et*14|t*17|t*17|t*16L"
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    enable_chunked_logits: true
+    entropy_requires_grad: false
+    lm_head_loss_chunk_size: 8192
   mindspeed:
     swap_optimizer: true
     use_fused_swiglu: true
@@ -137,7 +147,8 @@ actor:
   temperature: ${gconfig.temperature}
   kl_ctl: 0.0
   ppo_n_minibatches: 4
-  loss_aggregation: traj-mean
+  # loss_aggregation: traj-mean
+  loss_aggregation: prompt-mean
   recompute_logprob: false
   prox_logp_method: recompute
   use_decoupled_loss: true
@@ -180,6 +191,7 @@ actor:
         PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6"
         SWE_SANDBOX_BACKEND: "e2b"
+        AWEAGENT_E2B_BOOT_RETRIES: "5"
         SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent"
         AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6/AReaL-SWEAgent"
         SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
@@ -295,13 +307,13 @@ vllm:
   skip_tokenizer_init: false
   dtype: ${actor.dtype}
   max_model_len: ${gconfig.max_tokens}
-  gpu_memory_utilization: 0.6
+  gpu_memory_utilization: 0.85
   disable_sliding_window: false
   enforce_eager: false
   no_enable_chunked_prefill: false
   enable_expert_parallel: false
   no_enable_prefix_caching: false
-  # max_num_batched_tokens: 8192
+  max_num_batched_tokens: 16384
   max_num_seqs: 64
   compilation_config:
     cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
@@ -314,9 +326,12 @@ vllm:
   #   num_speculative_tokens: 3
 
 awex:
+  enable_colocate_mode: false
+  device_backend: npu
+  use_mindspeed: true
   meta_server_addr: auto
   comm_backend: hccl
-  weights_exchange_ipc_backend: cpu
+  weights_exchange_ipc_backend: npu
   weights_comm_nccl_group_size: 1
   weights_validation_steps: 0
   validate_weights_every_n_steps: 1
@@ -330,9 +345,11 @@ train_dataset:
   # path: /data/efs/g00844519/data/Scale-SWE/processed_to_upload.jsonl
   # path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-train-500-260418.parquet
   # path: /data/efs/g00844519/data/SWE-bench_Verified-yeyang/swe-bench-verified-481.parquet
+  # path: /data/efs/g00844519/data/SWE-bench-MA/swe_bench_filtered.parquet
   path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train.parquet
   # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train-random-16-overfit-low.parquet
   # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train-random-16-overfit-medium.parquet
+  # path: /sfs_data/bucket-devai/zhenanfan/code/data/coding-agent/R2E-Gym/R2E-Gym-Subset/4517-train-random-8-overfit-qwen3.6-medium.parquet
   type: rl
   max_length: 32768
   drop_last: true
@@ -383,7 +400,12 @@ stats_logger:
     mode: disabled
   swanlab:
     project: g00844519
-    name: opencode_v1.0.6_27b_64k_full_8node_bs64_ppo4_gspo
+    # name: opencode_v1.0.6_27b_64k_full_8node_bs64_ppo2_chunk16k_gspo_prompt-mean
+    # name: opencode_v1.0.6_27b_128k_full_8node_bs64_ppo4_chunk16k_gspo_traj-mean
+    # name: opencode_v1.0.6_27b_64k_overfit8_8node_bs64_ppo4_gspo
+    # name: opencode_v1.0.6_27b_64k_dummy_8node_bs64_ppo2
+    # name: opencode_v1.0.6_27b_128k_full_8node_bs64_ppo4_asympp_prompt-mean_external
+    name: opencode_v1.0.6_27b_128k_full_8node_bs64_ppo4_chunk8k_asympp_prompt-mean_external
     mode: cloud
     api_key: MHr2kFFcp5QZLSCPytEeE
 
