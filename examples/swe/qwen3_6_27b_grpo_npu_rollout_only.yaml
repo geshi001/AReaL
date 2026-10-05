@@ -9,9 +9,9 @@ tokenizer_path: ${actor.path}
 post_exit_hook: ""
 
 cluster:
-  n_nodes: 4
+  n_nodes: 2
   n_gpus_per_node: 16
-  fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-rollout
+  fileroot: /data/efs_25/g00844519/areal_fileroots/areal_104_gsm8k_codex/cc/experiments-27b-rollout-bench-2
   name_resolve:
     type: nfs
     nfs_record_root: /data/efs_25/g00844519/areal_fileroots/name_resolve-qwen36-27b-rollout
@@ -26,14 +26,14 @@ gconfig:
   max_tokens: 131072
   greedy: false
   temperature: 1.0
-  top_p: 0.95
+  top_p: 1.0
   top_k: -1
 
 rollout:
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
-  backend: "vllm:d32p1t2"
-  max_concurrent_rollouts: 64
+  backend: "vllm:d16p1t2"
+  max_concurrent_rollouts: 256
   queue_size: null
   consumer_batch_size: ${train_dataset.batch_size}
   max_head_offpolicyness: 0
@@ -45,11 +45,13 @@ rollout:
       mem: 32
       cmd: python3 -m areal.infra.rpc.rpc_server
       env_vars:
+        LOGURU_LEVEL: "WARNING"
         AREAL_PROXY_WARN_ONCE: "1" # Avoid warning spamming
         NCCL_TIMEOUT: 600
         PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout"
         SWE_SANDBOX_BACKEND: "e2b"
+        AWEAGENT_E2B_BOOT_RETRIES: "5"
         SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
         AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
         SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
@@ -166,6 +168,7 @@ actor:
         PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
         PYTHONPATH: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent:/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout"
         SWE_SANDBOX_BACKEND: "e2b"
+        AWEAGENT_E2B_BOOT_RETRIES: "5"
         SWE_AGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
         AWEAGENT_ROOT: "/data/efs/g00844519/areal/AReaL-v1.0.4-vLLM/AReaL-v1.0.6-rollout/AReaL-SWEAgent"
         SWEREX_GATEWAY_URL: "http://7.237.95.100:30099"
@@ -281,13 +284,13 @@ vllm:
   skip_tokenizer_init: false
   dtype: ${actor.dtype}
   max_model_len: ${gconfig.max_tokens}
-  gpu_memory_utilization: 0.8
+  gpu_memory_utilization: 0.85
   disable_sliding_window: false
   enforce_eager: false
   no_enable_chunked_prefill: false
   enable_expert_parallel: false
   no_enable_prefix_caching: false
-  # max_num_batched_tokens: 8192
+  max_num_batched_tokens: 16384
   max_num_seqs: 64
   compilation_config:
     cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
@@ -300,9 +303,12 @@ vllm:
   #   num_speculative_tokens: 3
 
 awex:
+  enable_colocate_mode: false
+  device_backend: npu
+  use_mindspeed: true
   meta_server_addr: auto
   comm_backend: hccl
-  weights_exchange_ipc_backend: cpu
+  weights_exchange_ipc_backend: npu
   weights_comm_nccl_group_size: 1
   weights_validation_steps: 0
   validate_weights_every_n_steps: 1
@@ -365,6 +371,12 @@ stats_logger:
   fileroot: ${cluster.fileroot}
   wandb:
     mode: disabled
+  swanlab:
+    project: g00844519
+    # name: opencode_v1.0.6_27b_64k_rollout_2node
+    name: opencode_v1.0.6_27b_128k_rollout_2node
+    mode: cloud
+    api_key: MHr2kFFcp5QZLSCPytEeE
 
 perf_tracer:
   enabled: false
