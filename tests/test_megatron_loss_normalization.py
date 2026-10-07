@@ -458,6 +458,9 @@ def test_forward_callback_preserves_loss_contract(with_count):
     )
     engine = SimpleNamespace(
         _ensure_ready=lambda: None,
+        _prepare_r3_forward_context=lambda mb_list: None,
+        _model_vp_stage=lambda model: 0,
+        _r3_enabled=False,
         enable_tree_training=False,
         is_vision_model=False,
         use_padded_seq=False,
@@ -546,6 +549,9 @@ def test_mtp_scale_uses_physical_tokens_with_sequence_loss(cp_size, vpp_size):
         config=SimpleNamespace(is_critic=False),
         dtype=torch.float32,
         _ensure_ready=lambda: None,
+        _prepare_r3_forward_context=lambda mb_list: None,
+        _model_vp_stage=lambda model: 0,
+        _r3_enabled=False,
         optimizer_zero_grad=lambda: None,
         optimizer_step=lambda: {},
         _normalize_batch_input=lambda inputs: (inputs, None),
