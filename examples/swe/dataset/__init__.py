@@ -36,6 +36,8 @@ from examples.swe.dataset.swe_bench import (
 )
 from examples.swe.dataset.swe_bench import matches as _is_swe_bench_row
 from examples.swe.dataset.swe_bench import normalize as _normalize_swe_bench
+from examples.swe.dataset.swe_bench_raw import matches as _is_raw_swe_bench_row
+from examples.swe.dataset.swe_bench_raw import normalize as _normalize_raw_swe_bench
 from examples.swe.dataset.swe_rebench_v2 import (
     build_swe_rebench_v2_eval_script,
     build_swe_rebench_v2_eval_setup_script,
@@ -79,6 +81,7 @@ _DATASET_ADAPTERS = (
     _DatasetAdapter(
         "multi_swe_bench", _is_multi_swe_bench_row, _normalize_multi_swe_bench
     ),
+    _DatasetAdapter("swe_bench", _is_raw_swe_bench_row, _normalize_raw_swe_bench),
     _DatasetAdapter("swe_bench", _is_swe_bench_row, _normalize_swe_bench),
 )
 
