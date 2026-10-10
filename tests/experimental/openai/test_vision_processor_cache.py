@@ -7,6 +7,9 @@ import pytest
 import torch
 
 from tests.experimental.openai.test_vision_export import _EchoEngine
+from tests.experimental.openai.test_vision_export import (
+    _generation_config_for_stub_tokenizers as _generation_config_for_stub_tokenizers,
+)
 from tests.experimental.openai.vision_stubs import (
     IMAGE_PAD_ID,
     PATCHES_PER_IMAGE,
