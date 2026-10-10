@@ -43,6 +43,17 @@ class _RecordingTokenizer(StubTokenizer):
         return super().apply_chat_template(messages, **kwargs)
 
 
+@pytest.fixture(autouse=True)
+def tokenizer_generation_config(tmp_path, monkeypatch):
+    """Resolve stop tokens from a local generation config, never the Hub."""
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": EOS_ID})
+    )
+    monkeypatch.setattr(
+        _RecordingTokenizer, "name_or_path", str(tmp_path), raising=False
+    )
+
+
 class _ConcurrentEngine:
     """Require overlapping episodes and return distinguishable inference records."""
 
