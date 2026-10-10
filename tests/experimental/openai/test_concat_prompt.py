@@ -10,6 +10,7 @@ import os
 
 import pytest
 from openai.types.chat import ChatCompletionToolParam
+from transformers import GenerationConfig
 
 from tests.experimental.openai.vision_stubs import StubTokenizer
 from tests.utils import get_model_path
@@ -753,12 +754,14 @@ class _ParallelTokenizer(StubTokenizer):
 
 
 @pytest.mark.asyncio
-async def test_tokenizer_pool_parallel_apis_and_concat_prefix():
+async def test_tokenizer_pool_parallel_apis_and_concat_prefix(tmp_path):
     """Two processes must render concurrently without moving the interaction cache."""
     from tests.experimental.openai.test_vision_export import _EchoEngine
 
     barrier = multiprocessing.get_context("spawn").Barrier(3)
     tokenizer = _ParallelTokenizer(barrier)
+    tokenizer.name_or_path = str(tmp_path)
+    GenerationConfig(eos_token_id=tokenizer.eos_token_id).save_pretrained(tmp_path)
     pool = TokenizerPool(tokenizer, workers=2)
     engine = _EchoEngine(tokenizer)
     client = ArealOpenAI(
