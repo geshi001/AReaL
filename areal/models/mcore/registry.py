@@ -861,6 +861,16 @@ def make_mcore_model(
         if mcore_config.freeze_moe_router:
             pre_wrap_hook = partial(_freeze_moe_router, pre_wrap_hook=pre_wrap_hook)
 
+        precision_wrapper_kwargs = {}
+        if hf_config.model_type in ("qwen3_5", "qwen3_5_moe"):
+            from areal.engine.megatron_utils.mindspeed_gdn_patch import (
+                wrap_gdn_mixed_precision,
+            )
+
+            precision_wrapper_kwargs["mixed_precision_wrapper"] = (
+                wrap_gdn_mixed_precision
+            )
+
         models = provider.provide_distributed_model(
             ddp_config=ddp_config,
             fp16=tf_config.fp16,
@@ -870,6 +880,7 @@ def make_mcore_model(
             wrap_with_ddp=mcore_config.wrap_with_ddp,
             overlap_param_gather_with_optimizer_step=mcore_config.overlap_param_gather_with_optimizer_step,
             pre_wrap_hook=pre_wrap_hook,
+            **precision_wrapper_kwargs,
         )
         models = list(models)
 

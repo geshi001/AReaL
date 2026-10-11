@@ -1,13 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 import types
+
+import pytest
+import torch
 
 import areal.engine.megatron_utils.mindspeed_gdn_patch as gdn_patch
 from areal.engine.megatron_utils.mindspeed_gdn_patch import (
     ensure_mindspeed_gdn_conv1d,
     has_mindspeed_gdn_conv1d,
     has_mindspeed_gdn_model_classes,
+    wrap_gdn_mixed_precision,
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_wrap_gdn_mixed_precision_preserves_fp32_parameters(monkeypatch, dtype):
+    """Only decay/norm stay FP32, without rounding values or replacing params."""
+
+    class GDN(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.A_log = torch.nn.Parameter(torch.tensor([0.123456789]))
+            self.dt_bias = torch.nn.Parameter(torch.tensor([0.123456789]))
+            self.out_norm = torch.nn.Linear(1, 1, bias=False)
+            self.out_norm.weight.data.fill_(0.968505859375)
+
+    model = torch.nn.Sequential(GDN(), torch.nn.Linear(1, 1))
+    params = [model[0].A_log, model[0].out_norm.weight]
+    original = [param.detach().clone() for param in params]
+    gdn_module = types.ModuleType("megatron.core.ssm.gated_delta_net")
+    gdn_module.GatedDeltaNet = GDN
+    wrapper_module = types.ModuleType("megatron.core.transformer.module")
+
+    def wrapper(config, module):
+        return torch.nn.Sequential(module.to(config.dtype))
+
+    wrapper_module.Float16Module = wrapper
+    monkeypatch.setitem(sys.modules, gdn_module.__name__, gdn_module)
+    monkeypatch.setitem(sys.modules, wrapper_module.__name__, wrapper_module)
+
+    wrapped = wrap_gdn_mixed_precision(types.SimpleNamespace(dtype=dtype), model)
+
+    assert wrapped[0] is model
+    assert model[0].A_log is params[0] and model[0].out_norm.weight is params[1]
+    for param, value in zip(params, original):
+        assert param.dtype == torch.float32
+        torch.testing.assert_close(param, value, rtol=0, atol=0)
+    assert model[0].dt_bias.dtype == dtype
+    assert model[1].weight.dtype == dtype
 
 
 def test_ensure_mindspeed_gdn_conv1d_binds_selected_backend(monkeypatch):
