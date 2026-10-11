@@ -3939,12 +3939,30 @@ class MegatronEngine(TrainEngine):
             else:
                 # Frozen MTP tensors are merged after Bridge writes the backbone.
                 # Mixed backbone/MTP shards must be written even when incomplete.
-                self.bridge.save_hf_pretrained(
-                    self.model,
-                    path,
-                    source_path=base_model_path,
-                    strict=not self._mtp_head_dropped,
-                )
+                writer_stride = int(os.environ.get("AREAL_HF_SAVE_WRITER_STRIDE", "0"))
+                if writer_stride > 0:
+                    from areal.engine.megatron_utils.hf_checkpoint import (
+                        hf_save_grad_buffers,
+                        save_hf_distributed,
+                    )
+
+                    with hf_save_grad_buffers(self.model, current_platform):
+                        save_hf_distributed(
+                            self.bridge,
+                            self.model,
+                            path,
+                            source_path=base_model_path,
+                            stride=writer_stride,
+                            mtp_head_dropped=self._mtp_head_dropped,
+                            verify=os.environ.get("AREAL_HF_SAVE_VERIFY", "0") == "1",
+                        )
+                else:
+                    self.bridge.save_hf_pretrained(
+                        self.model,
+                        path,
+                        source_path=base_model_path,
+                        strict=not self._mtp_head_dropped,
+                    )
         else:
             with patch_torch_all_gather_object():
                 if self.config.use_merged_lora:
