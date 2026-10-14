@@ -15,6 +15,16 @@ import torch
 import torch.distributed as dist
 
 
+def mtp_layer_prefixes(hf_config: Any) -> tuple[str, ...]:
+    """GLM/DeepSeek append next-token predictors after the base HF layers."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    count = getattr(text_config, "num_nextn_predict_layers", 0) or 0
+    layers = getattr(text_config, "num_hidden_layers", None)
+    if not count or layers is None:
+        return ()
+    return tuple(f"model.layers.{i}." for i in range(layers, layers + count))
+
+
 @contextmanager
 def hf_save_grad_buffers(models: list, platform: Any) -> Iterator[None]:
     """Discard independent, finished-step gradients during weight-only export.
@@ -144,6 +154,7 @@ def save_hf_distributed(
     source_path: str | None,
     stride: int,
     mtp_head_dropped: bool,
+    mtp_prefixes: tuple[str, ...] = ("mtp.",),
     verify: bool = False,
 ) -> None:
     """Preserve native HF conversion, artifacts, shard layout and index writing.
@@ -162,7 +173,7 @@ def save_hf_distributed(
     if bridge.export_weight_dtype == "fp8" or any(is_quantized(m) for m in model):
         raise ValueError("Distributed HF export supports only unquantized weights")
 
-    ignored = ("mtp.",) if mtp_head_dropped else ()
+    ignored = mtp_prefixes if mtp_head_dropped else ()
     weight_map = {
         name: filename
         for name, filename in source.key_to_filename_map.items()
