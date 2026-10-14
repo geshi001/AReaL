@@ -14,6 +14,7 @@ import torch
 
 from areal.engine.megatron_utils.hf_checkpoint import (
     hf_save_grad_buffers,
+    mtp_layer_prefixes,
     save_hf_distributed,
     writer_cpu_weights,
     writer_filenames,
@@ -197,11 +198,14 @@ def test_writer_cpu_weights_verification_matches_bf16_payload():
     }
 
 
-def test_save_hf_distributed_preserves_artifacts_and_mtp_policy(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mtp_prefix", ["mtp.", "model.layers.78."])
+def test_save_hf_distributed_preserves_artifacts_and_mtp_policy(
+    monkeypatch, tmp_path, mtp_prefix
+):
     """Exercise lazy export consumption under no_grad and native save options."""
 
     class Source:
-        key_to_filename_map = {"x": "b", "mtp.x": "a"}
+        key_to_filename_map = {"x": "b", f"{mtp_prefix}x": "a"}
 
         def save_generator(self, weights, path, **kwargs):
             assert not torch.is_grad_enabled()
@@ -210,7 +214,7 @@ def test_save_hf_distributed_preserves_artifacts_and_mtp_policy(monkeypatch, tmp
                 "strict": False,
                 "distributed_save": True,
                 "save_every_n_ranks": 2,
-                "ignored_source_key_prefixes": ("mtp.",),
+                "ignored_source_key_prefixes": (mtp_prefix,),
             }
             saved = list(weights)
             assert len(saved) == 1
@@ -248,6 +252,7 @@ def test_save_hf_distributed_preserves_artifacts_and_mtp_policy(monkeypatch, tmp
         source_path="original",
         stride=2,
         mtp_head_dropped=True,
+        mtp_prefixes=(mtp_prefix,),
         verify=True,
     )
     artifact_save.assert_called_once_with(
@@ -256,6 +261,64 @@ def test_save_hf_distributed_preserves_artifacts_and_mtp_policy(monkeypatch, tmp
     assert barrier.call_count == 2
     manifest = json.loads((tmp_path / "areal-export-rank-00000.json").read_text())
     assert set(manifest) == {"x"}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_mtp_layer_prefixes_preserves_base_layer_boundary(nested):
+    """Only appended nextn layers, including multiple heads, are frozen MTP."""
+    config = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=2)
+    if nested:
+        config = SimpleNamespace(text_config=config)
+    prefixes = mtp_layer_prefixes(config)
+    assert prefixes == ("model.layers.78.", "model.layers.79.")
+    assert not "model.layers.77.mlp.weight".startswith(prefixes)
+    assert not "model.layers.780.mlp.weight".startswith(prefixes)
+    assert mtp_layer_prefixes(SimpleNamespace(mtp_num_hidden_layers=1)) == ()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_glm_mtp_splice_preserves_frozen_head_and_updated_base(tmp_path, nested):
+    """GLM names its untrained head as an appended model.layers block."""
+    from safetensors.torch import load_file, save_file
+
+    from areal.engine.megatron_utils.frozen_mtp import (
+        FrozenMTPState,
+        validate_mtp_checkpoint,
+    )
+
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    output.mkdir()
+    base_key, mtp_key = "model.layers.77.norm.weight", "model.layers.78.eh_proj.weight"
+    source_weights = {base_key: torch.zeros(2), mtp_key: torch.arange(4.0)}
+    shard = "model-00001.safetensors"
+    save_file(source_weights, str(source / shard))
+    save_file({base_key: torch.ones(2)}, str(output / shard))
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: shard for key in source_weights}})
+    )
+    config = {"num_hidden_layers": 78, "num_nextn_predict_layers": 1}
+    if nested:
+        config = {"text_config": config}
+    (source / "config.json").write_text(json.dumps(config))
+    (output / "config.json").write_text(json.dumps(config))
+    validate_mtp_checkpoint(str(source))
+    state = FrozenMTPState.load(str(source))
+    assert set(state.shards[shard]) == {mtp_key}
+    state.export(str(output))
+
+    restored = load_file(str(output / shard))
+    torch.testing.assert_close(restored[base_key], torch.ones(2), rtol=0, atol=0)
+    torch.testing.assert_close(
+        restored[mtp_key], source_weights[mtp_key], rtol=0, atol=0
+    )
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    assert index["weight_map"] == {key: shard for key in source_weights}
+    assert index["metadata"]["total_size"] == 24
+    saved_config = json.loads((output / "config.json").read_text())
+    assert (
+        saved_config.get("text_config", saved_config)["num_nextn_predict_layers"] == 1
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
