@@ -3943,6 +3943,7 @@ class MegatronEngine(TrainEngine):
                 if writer_stride > 0:
                     from areal.engine.megatron_utils.hf_checkpoint import (
                         hf_save_grad_buffers,
+                        mtp_layer_prefixes,
                         save_hf_distributed,
                     )
 
@@ -3954,6 +3955,7 @@ class MegatronEngine(TrainEngine):
                             source_path=base_model_path,
                             stride=writer_stride,
                             mtp_head_dropped=self._mtp_head_dropped,
+                            mtp_prefixes=("mtp.",) + mtp_layer_prefixes(self.hf_config),
                             verify=os.environ.get("AREAL_HF_SAVE_VERIFY", "0") == "1",
                         )
                 else:

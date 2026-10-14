@@ -8,17 +8,25 @@ import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from areal.engine.megatron_utils.hf_checkpoint import mtp_layer_prefixes
+
 _MTP_COUNTS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
 
 
 def is_mtp_key(name: str) -> bool:
     return any(part == "mtp" or part.startswith("nextn") for part in name.split("."))
+
+
+def _source_mtp_prefixes(root: Path) -> tuple[str, ...]:
+    config = json.loads((root / "config.json").read_text())
+    return mtp_layer_prefixes(SimpleNamespace(**config.get("text_config", config)))
 
 
 def _read_safetensors_header(path: Path) -> dict[str, Any]:
@@ -32,6 +40,7 @@ def _read_safetensors_header(path: Path) -> dict[str, Any]:
 def read_mtp_tensors(source: str) -> dict[str, dict[str, torch.Tensor]]:
     """Read every declared MTP tensor, rejecting missing shards or keys."""
     root = Path(source)
+    prefixes = _source_mtp_prefixes(root)
     index = root / "model.safetensors.index.json"
     if index.exists():
         weight_map = json.loads(index.read_text())["weight_map"]
@@ -40,7 +49,7 @@ def read_mtp_tensors(source: str) -> dict[str, dict[str, torch.Tensor]]:
             weight_map = {name: "model.safetensors" for name in f.keys()}
     shards: dict[str, list[str]] = {}
     for name, filename in weight_map.items():
-        if is_mtp_key(name):
+        if is_mtp_key(name) or name.startswith(prefixes):
             shards.setdefault(filename, []).append(name)
     result = {}
     for filename, names in shards.items():
@@ -72,13 +81,14 @@ def _merge_config(config: dict[str, Any], mtp: dict[str, Any]) -> None:
 def validate_mtp_checkpoint(source: str) -> None:
     """Require MTP weights before Bridge loads a trainable head."""
     root = Path(source)
+    prefixes = _source_mtp_prefixes(root)
     index = root / "model.safetensors.index.json"
     if index.exists():
         names = json.loads(index.read_text())["weight_map"]
     else:
         with safe_open(root / "model.safetensors", framework="pt", device="cpu") as f:
             names = f.keys()
-    if not any(is_mtp_key(name) for name in names):
+    if not any(is_mtp_key(name) or name.startswith(prefixes) for name in names):
         raise ValueError(f"No MTP weights found in {source}")
 
 
