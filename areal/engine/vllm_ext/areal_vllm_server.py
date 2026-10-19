@@ -4,7 +4,10 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
+import time
+from argparse import ArgumentParser
 from http import HTTPStatus
 from typing import Any
 
@@ -171,11 +174,34 @@ _original_serve_tokens_full_generator = ServingTokens.serve_tokens_full_generato
 
 
 def _per_request_metrics_enabled() -> bool:
-    return os.getenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "0") == "1"
+    return os.getenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "1") == "1"
+
+
+def _configure_observability_defaults(parser: ArgumentParser) -> None:
+    """Enable detailed collection in the wrapper, without changing YAML config.
+
+    Explicit vLLM CLI options still take precedence. Older vLLM versions can
+    use the request-timing shim even when they do not expose the native flag.
+    """
+    defaults = {
+        "enable_logging_iteration_details": True,
+        "enable_per_request_metrics": _per_request_metrics_enabled(),
+    }
+    for name, enabled in defaults.items():
+        option = f"--{name.replace('_', '-')}"
+        if option in parser._option_string_actions:
+            parser.set_defaults(**{name: enabled})
+        elif name == "enable_logging_iteration_details":
+            logger.warning(
+                "Installed vLLM does not support %s; iteration details are unavailable",
+                option,
+            )
 
 
 def _duration_ms(end: Any, start: Any) -> float | None:
     if not isinstance(end, int | float) or not isinstance(start, int | float):
+        return None
+    if not math.isfinite(end) or not math.isfinite(start):
         return None
     if end <= 0 or start <= 0 or end < start:
         return None
@@ -185,9 +211,14 @@ def _duration_ms(end: Any, start: Any) -> float | None:
 def _extract_request_timing_metrics(
     final_res_batch: list[Any],
 ) -> dict[str, float | int]:
-    if not final_res_batch:
+    # Timestamps describe one generation stream, not a batch of prompts or
+    # multiple sampled completions. Do not attach the first stream to all of them.
+    if len(final_res_batch) != 1:
         return {}
     final_output = final_res_batch[0]
+    outputs = getattr(final_output, "outputs", None)
+    if outputs is not None and len(outputs) != 1:
+        return {}
     metrics = getattr(final_output, "metrics", None)
     if metrics is None:
         return {}
@@ -205,30 +236,54 @@ def _extract_request_timing_metrics(
         getattr(metrics, "first_token_ts", None),
     )
     ttft = getattr(metrics, "first_token_latency", None)
-    ttft_ms = float(ttft) * 1000 if isinstance(ttft, int | float) and ttft > 0 else None
+    arrival_ttft_ms = (
+        float(ttft) * 1000
+        if isinstance(ttft, int | float) and math.isfinite(ttft) and ttft > 0
+        else None
+    )
 
     num_tokens = getattr(metrics, "num_generation_tokens", None)
+    if outputs is not None:
+        num_tokens = len(outputs[0].token_ids)
     mean_itl_ms = None
+    decode_tokens_per_second = None
     tokens_per_second = None
     if isinstance(num_tokens, int) and num_tokens > 1 and decode_ms is not None:
         output_intervals = num_tokens - 1
         mean_itl_ms = decode_ms / output_intervals
         generation_seconds = decode_ms / 1000
         if generation_seconds > 0:
-            tokens_per_second = output_intervals / generation_seconds
+            decode_tokens_per_second = output_intervals / generation_seconds
+    inference_ms = _duration_ms(
+        getattr(metrics, "last_token_ts", None),
+        getattr(metrics, "scheduled_ts", None),
+    )
+    if isinstance(num_tokens, int) and inference_ms is not None and inference_ms > 0:
+        tokens_per_second = num_tokens * 1000 / inference_ms
 
     values = {
         "queue_time_ms": queue_ms,
-        "time_to_first_token_ms": ttft_ms,
+        # Match vLLM 0.26's native definitions. Keep AReaL's arrival-based
+        # latency separately so its existing engine TTFT remains comparable.
+        "time_to_first_token_ms": prefill_ms,
+        "arrival_to_first_token_ms": arrival_ttft_ms,
         "prefill_time_ms": prefill_ms,
         "generation_time_ms": decode_ms,
         "decode_time_ms": decode_ms,
         "mean_itl_ms": mean_itl_ms,
         "tokens_per_second": tokens_per_second,
+        "decode_tokens_per_second": decode_tokens_per_second,
     }
     result: dict[str, float | int] = {
         key: value for key, value in values.items() if value is not None
     }
+
+    # Retain the source timestamps for offline cross-reference. Engine-core
+    # monotonic timestamps are deliberately not labeled as Unix wall time.
+    for field in ("queued_ts", "scheduled_ts", "first_token_ts", "last_token_ts"):
+        value = getattr(metrics, field, None)
+        if isinstance(value, int | float) and math.isfinite(value) and value > 0:
+            result[f"engine_{field}_monotonic_s"] = float(value)
 
     # RequestOutput reports how many prompt tokens were skipped by prefix-cache
     # reuse. Keep this per-request value beside the latency metrics so offline
@@ -272,7 +327,8 @@ def _capture_request_output_timing(
         tokenizer,
         request_metadata,
     )
-    _record_request_timing(request_id, final_res_batch)
+    if (getattr(request, "n", None) or 1) == 1:
+        _record_request_timing(request_id, final_res_batch)
     return response
 
 
@@ -627,7 +683,7 @@ async def _wait_if_paused():
 
 
 def _attach_request_timing(response: Any) -> Any:
-    """Add captured metrics to a non-streaming JSON response, if available."""
+    """Export timing in both the response and the existing instance log."""
     structured = isinstance(response, GenerateResponse)
     if not _per_request_metrics_enabled():
         return ORJSONResponse(response.model_dump()) if structured else response
@@ -636,11 +692,37 @@ def _attach_request_timing(response: Any) -> Any:
 
     content = response.model_dump() if structured else json.loads(response.body)
     request_id = content.get("id") or content.get("request_id")
-    timing = _request_timing_metrics.pop(request_id, None)
+    timing = _request_timing_metrics.pop(request_id, {})
+    native_metrics = content.get("metrics")
+    # Native vLLM definitions win (notably tokens_per_second); the shim only
+    # fills absent fields and supplies token-in/token-out timing on releases
+    # where --enable-per-request-metrics covers only the OpenAI endpoints.
+    timing = {**timing, **(native_metrics if isinstance(native_metrics, dict) else {})}
     if not timing:
         return ORJSONResponse(content) if structured else response
 
     content["metrics"] = timing
+    # Save one machine-readable record per completed HTTP generation segment,
+    # even for workflows that do not export request_timings in rollout JSONL.
+    # No prompts, generated text, or token-id arrays are logged here.
+    logger.info(
+        "AReaL request metrics: %s",
+        json.dumps(
+            {
+                "schema_version": 1,
+                "request_id": request_id,
+                "recorded_at_unix_ns": time.time_ns(),
+                "api_server_pid": os.getpid(),
+                "model": content.get("model"),
+                "usage": content.get("usage"),
+                "finish_reasons": [
+                    choice.get("finish_reason") for choice in content.get("choices", [])
+                ],
+                "metrics": timing,
+            },
+            separators=(",", ":"),
+        ),
+    )
     if structured:
         return ORJSONResponse(content)
     headers = {
@@ -787,9 +869,16 @@ if __name__ == "__main__":
         description="vLLM OpenAI-Compatible RESTful API server."
     )
     parser = make_arg_parser(parser)
+    _configure_observability_defaults(parser)
     args = parser.parse_args()
     # The exact-token rollout endpoint is opt-in.
     args.enable_scale_out = True
+    if hasattr(args, "enable_per_request_metrics"):
+        # Share the parsed setting with spawned API workers and the compatibility
+        # shim, including an explicit --no-enable-per-request-metrics override.
+        os.environ["AREAL_VLLM_ENABLE_PER_REQUEST_METRICS"] = (
+            "1" if args.enable_per_request_metrics else "0"
+        )
     validate_parsed_serve_args(args)
 
     if getattr(args, "headless", False):

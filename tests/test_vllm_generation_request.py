@@ -870,13 +870,19 @@ def test_vllm_request_output_metrics_are_exported():
     )
 
     assert result["queue_time_ms"] == 2000.0
-    assert result["time_to_first_token_ms"] == 6000.0
+    assert result["time_to_first_token_ms"] == 3000.0
+    assert result["arrival_to_first_token_ms"] == 6000.0
     assert result["prefill_time_ms"] == 3000.0
     assert result["decode_time_ms"] == 10000.0
     assert result["generation_time_ms"] == 10000.0
     assert result["mean_itl_ms"] == 1000.0
-    assert result["tokens_per_second"] == 1.0
+    assert result["tokens_per_second"] == pytest.approx(11 / 13)
+    assert result["decode_tokens_per_second"] == 1.0
     assert result["cached_prompt_tokens"] == 96
+    assert result["engine_queued_ts_monotonic_s"] == 10.0
+    assert result["engine_scheduled_ts_monotonic_s"] == 12.0
+    assert result["engine_first_token_ts_monotonic_s"] == 15.0
+    assert result["engine_last_token_ts_monotonic_s"] == 25.0
 
 
 def test_vllm_request_output_metrics_tolerate_missing_cache_count():
@@ -940,6 +946,137 @@ def test_token_in_out_response_receives_captured_metrics(monkeypatch):
     assert request_id not in areal_vllm_server._request_timing_metrics
 
 
+def test_vllm_observability_defaults_enable_both_flags(monkeypatch):
+    """AReaL should enable detailed collection without changing its YAML schema."""
+    from argparse import ArgumentParser, BooleanOptionalAction
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.delenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", raising=False)
+    parser = ArgumentParser()
+    parser.add_argument(
+        "--enable-logging-iteration-details", action=BooleanOptionalAction
+    )
+    parser.add_argument("--enable-per-request-metrics", action=BooleanOptionalAction)
+
+    areal_vllm_server._configure_observability_defaults(parser)
+    args = parser.parse_args([])
+
+    assert args.enable_logging_iteration_details is True
+    assert args.enable_per_request_metrics is True
+    assert areal_vllm_server._per_request_metrics_enabled() is True
+
+
+def test_vllm_observability_defaults_respect_explicit_cli_overrides(monkeypatch):
+    """Native negative flags must still disable the wrapper's defaults."""
+    from argparse import ArgumentParser, BooleanOptionalAction
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.delenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", raising=False)
+    parser = ArgumentParser()
+    parser.add_argument(
+        "--enable-logging-iteration-details", action=BooleanOptionalAction
+    )
+    parser.add_argument("--enable-per-request-metrics", action=BooleanOptionalAction)
+    areal_vllm_server._configure_observability_defaults(parser)
+
+    args = parser.parse_args(
+        ["--no-enable-logging-iteration-details", "--no-enable-per-request-metrics"]
+    )
+
+    assert args.enable_logging_iteration_details is False
+    assert args.enable_per_request_metrics is False
+
+
+def test_vllm_observability_defaults_respect_legacy_environment_override(monkeypatch):
+    """The existing environment switch remains a supported opt-out."""
+    from argparse import ArgumentParser, BooleanOptionalAction
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.setenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "0")
+    parser = ArgumentParser()
+    parser.add_argument("--enable-per-request-metrics", action=BooleanOptionalAction)
+    areal_vllm_server._configure_observability_defaults(parser)
+
+    assert parser.parse_args([]).enable_per_request_metrics is False
+    assert parser.parse_args(
+        ["--enable-per-request-metrics"]
+    ).enable_per_request_metrics
+
+
+def test_vllm_observability_defaults_tolerate_older_parsers(monkeypatch):
+    """Unsupported flags must not be injected into an older vLLM namespace."""
+    from argparse import ArgumentParser
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    warnings = []
+    monkeypatch.delenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", raising=False)
+    monkeypatch.setattr(
+        areal_vllm_server.logger, "warning", lambda *args: warnings.append(args)
+    )
+    parser = ArgumentParser()
+
+    areal_vllm_server._configure_observability_defaults(parser)
+
+    assert vars(parser.parse_args([])) == {}
+    assert len(warnings) == 1
+    assert areal_vllm_server._per_request_metrics_enabled() is True
+
+
+def test_request_timing_preserves_native_metrics_and_logs_json(monkeypatch):
+    """The compatibility shim must not overwrite native metric definitions."""
+    import json
+
+    from fastapi.responses import JSONResponse
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.delenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", raising=False)
+    monkeypatch.setattr(areal_vllm_server.time, "time_ns", lambda: 123456789)
+    logged = []
+    monkeypatch.setattr(
+        areal_vllm_server.logger, "info", lambda *args: logged.append(args)
+    )
+    request_id = "request-native-metrics"
+    areal_vllm_server._request_timing_metrics[request_id] = {
+        "mean_itl_ms": 7.0,
+        "tokens_per_second": 999.0,
+        "decode_time_ms": 35.0,
+        "arrival_to_first_token_ms": 20.0,
+    }
+    original = JSONResponse(
+        {
+            "id": request_id,
+            "model": "test-model",
+            "choices": [{"finish_reason": "length"}],
+            "usage": {"prompt_tokens": 128, "completion_tokens": 6},
+            "metrics": {"mean_itl_ms": 7.0, "tokens_per_second": 120.0},
+        },
+        headers={"x-request-id": request_id},
+    )
+
+    response = areal_vllm_server._attach_request_timing(original)
+    content = json.loads(response.body)
+    log_format, log_json = logged[0]
+    record = json.loads(log_json)
+
+    assert content["metrics"]["tokens_per_second"] == 120.0
+    assert content["metrics"]["decode_time_ms"] == 35.0
+    assert response.headers["x-request-id"] == request_id
+    assert int(response.headers["content-length"]) == len(response.body)
+    assert request_id not in areal_vllm_server._request_timing_metrics
+    assert log_format == "AReaL request metrics: %s"
+    assert record["schema_version"] == 1
+    assert record["request_id"] == request_id
+    assert record["recorded_at_unix_ns"] == 123456789
+    assert record["usage"] == content["usage"]
+    assert record["finish_reasons"] == ["length"]
+    assert record["metrics"] == content["metrics"]
+
+
 @pytest.mark.parametrize("metrics_enabled", [True, False])
 def test_r3_response_encodes_once_without_json_roundtrip(monkeypatch, metrics_enabled):
     """Large routed-expert payloads stay structured until the final response."""
@@ -991,6 +1128,7 @@ async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stre
 
     from areal.engine.vllm_ext import areal_vllm_server as server
 
+    monkeypatch.setenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "0")
     original = server.JSONResponse({"native": True})
     native = AsyncMock(return_value=original)
     structured = server.GenerateResponse(
@@ -1052,3 +1190,114 @@ async def test_r3_generate_error_preserves_status_and_pd_active_count(monkeypatc
     assert result.status_code == 400
     assert result.body == server.JSONResponse(error.model_dump()).body
     assert server._pd_active_requests == 0
+
+
+def test_request_timing_logs_native_metrics_without_shim(monkeypatch):
+    """Already-native responses should be saved even without captured output."""
+    import json
+
+    from fastapi.responses import JSONResponse
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.delenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", raising=False)
+    logged = []
+    monkeypatch.setattr(
+        areal_vllm_server.logger, "info", lambda *args: logged.append(args)
+    )
+    native = {"mean_itl_ms": None, "tokens_per_second": 5.0}
+
+    response = areal_vllm_server._attach_request_timing(
+        JSONResponse({"id": "native-only", "metrics": native})
+    )
+
+    assert json.loads(response.body)["metrics"] == native
+    assert len(logged) == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_request_timing_missing_metrics_does_not_log_or_modify_response(
+    monkeypatch, enabled
+):
+    """Absent/disabled metrics must not manufacture a timing record."""
+    from fastapi.responses import JSONResponse
+
+    from areal.engine.vllm_ext import areal_vllm_server
+
+    monkeypatch.setenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "1" if enabled else "0")
+    logged = []
+    monkeypatch.setattr(
+        areal_vllm_server.logger, "info", lambda *args: logged.append(args)
+    )
+    original = JSONResponse({"request_id": "no-metrics", "choices": []})
+
+    assert areal_vllm_server._attach_request_timing(original) is original
+    assert logged == []
+
+
+@pytest.mark.parametrize("multiple_prompts", [True, False])
+def test_request_timing_does_not_attribute_multiple_streams_to_one_request(
+    multiple_prompts,
+):
+    """Batched prompts and n>1 must not inherit the first stream's timing."""
+    from types import SimpleNamespace
+
+    from areal.engine.vllm_ext.areal_vllm_server import _extract_request_timing_metrics
+
+    output = SimpleNamespace(
+        metrics=SimpleNamespace(first_token_ts=10.0, last_token_ts=20.0),
+        outputs=[SimpleNamespace(token_ids=[1, 2])],
+    )
+    batch = [output, output] if multiple_prompts else [output]
+    if not multiple_prompts:
+        output.outputs *= 2
+
+    assert _extract_request_timing_metrics(batch) == {}
+
+
+def test_vllm_parse_generation_response_keeps_existing_arrival_ttft_semantics():
+    """Enabling native metrics must not remove queueing from engine TTFT."""
+    response = {
+        "request_id": "request-native-ttft",
+        "choices": [{"finish_reason": "stop", "token_ids": [], "logprobs": None}],
+        "metrics": {
+            "time_to_first_token_ms": 30.0,
+            "arrival_to_first_token_ms": 50.0,
+            "queue_time_ms": 20.0,
+            "prefill_time_ms": 30.0,
+        },
+    }
+
+    result = VLLMBackend().parse_generation_response(response)
+
+    assert result.timing["time_to_first_token_ms"] == 50.0
+    assert result.timing["scheduled_to_first_token_ms"] == 30.0
+    assert response["metrics"]["time_to_first_token_ms"] == 30.0
+
+
+def test_request_timing_single_token_has_no_derived_itl():
+    """The first output token alone provides no decode-token interval."""
+    from types import SimpleNamespace
+
+    from areal.engine.vllm_ext.areal_vllm_server import _extract_request_timing_metrics
+
+    output = SimpleNamespace(
+        metrics=SimpleNamespace(
+            queued_ts=10.0,
+            scheduled_ts=11.0,
+            first_token_ts=12.0,
+            last_token_ts=12.0,
+            first_token_latency=2.0,
+            num_generation_tokens=1,
+        ),
+        outputs=[SimpleNamespace(token_ids=[101])],
+    )
+
+    result = _extract_request_timing_metrics([output])
+
+    assert result["time_to_first_token_ms"] == 1000.0
+    assert result["arrival_to_first_token_ms"] == 2000.0
+    assert result["decode_time_ms"] == 0.0
+    assert result["tokens_per_second"] == 1.0
+    assert "mean_itl_ms" not in result
+    assert "decode_tokens_per_second" not in result
