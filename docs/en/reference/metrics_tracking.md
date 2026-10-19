@@ -138,6 +138,60 @@ def export_stats(self) -> dict[str, float]:
 
 ## API Reference
 
+### Detailed vLLM observations
+
+AReaL's vLLM server wrapper enables `--enable-logging-iteration-details` and
+`--enable-per-request-metrics` by default when the installed vLLM supports them. This
+does not change the AReaL YAML configuration schema. Explicit negative CLI flags
+override these defaults; `AREAL_VLLM_ENABLE_PER_REQUEST_METRICS=0` also opts out of
+request-level collection. Keep vLLM statistics logging enabled. An older vLLM without
+iteration-detail support emits a warning and can still use AReaL's request-timing
+compatibility shim.
+
+These observations are saved through the existing server stdout/stderr export:
+
+- vLLM's `Engine ... Iteration(...)` lines retain per-iteration scheduled context and
+  generation request/token counts, elapsed time, and KV cache usage.
+- AReaL adds one `AReaL request metrics: {JSON}` line per non-streaming generation
+  response with available timing, for `/inference/v1/generate` and `/v1/completions`.
+  The JSON includes `schema_version`, `request_id`, `recorded_at_unix_ns`,
+  `api_server_pid`, model, token usage, finish reasons, and `metrics`. No prompt text,
+  output text, or token-ID arrays are included.
+
+With Ray's instance-log export these lines appear in `rollout_N.log` or the
+corresponding `rollout_N.node-R.log` shard, depending on which process emits them. Other
+launchers retain their existing server log destinations. This also saves request
+observations for workflows that do not export timing diagnostics in rollout JSONL.
+Streaming responses are not buffered or rewritten by this export.
+
+Native response metrics take precedence over the compatibility shim. On the
+token-in/token-out path, the shim supplies metrics that vLLM 0.26 does not expose
+through that endpoint. `time_to_first_token_ms` in the HTTP response follows vLLM 0.26's
+scheduling-to-first-token definition; `arrival_to_first_token_ms` separately preserves
+the arrival-based latency. `generation_time_ms` and `decode_time_ms` cover first-to-last
+output token, and `mean_itl_ms` divides that interval by output token count minus one.
+`tokens_per_second` includes prefill; `decode_tokens_per_second` is the reciprocal
+decode-only rate. Single-token responses have no derived mean ITL. Multiple prompts or
+multiple sampled completions are not assigned the first stream's timing.
+
+When available, `engine_queued_ts_monotonic_s`, `engine_scheduled_ts_monotonic_s`,
+`engine_first_token_ts_monotonic_s`, and `engine_last_token_ts_monotonic_s` retain the
+engine's raw monotonic timestamps. They are not Unix timestamps and must not be directly
+plotted on a wall-clock axis. `recorded_at_unix_ns` is the API server's export time, not
+the request start time. No per-request DP engine ID is inferred when vLLM does not
+provide one.
+
+The backend preserves AReaL's existing arrival-based engine TTFT while retaining the
+native value as `scheduled_to_first_token_ms`. Existing agent-trajectory exports
+continue saving these observations in `request_timings[].vllm_requests[]`, including
+server address and client-side HTTP timestamps. This does not introduce new training
+tensors or automatically enable trajectory dumping.
+
+Iteration elapsed time is CPU-side timing, not a guaranteed full GPU/NPU batch duration
+or exact TPOT, especially with asynchronous execution. Detailed logging increases log
+volume and can affect performance; evaluate overhead for the intended workload before
+comparing benchmark results.
+
 ### Recording Methods
 
 | Method                        | Use Case                    | Example                                  |
