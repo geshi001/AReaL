@@ -25,6 +25,7 @@ from areal.api.cli_args import (
     SchedulingSpec,
     SchedulingStrategy,
     SchedulingStrategyType,
+    SGLangConfig,
     vLLMConfig,
 )
 from areal.infra.scheduler.exceptions import (
@@ -258,6 +259,10 @@ def test_read_log_tail_aggregates_worker_logs(tmp_path):
     log_dir = Path(scheduler._log_path_of("rollout")).parent
     (log_dir / "rollout_0.log").write_text("instance zero\n")
     (log_dir / "rollout_1.log").write_text("instance one\n")
+    (log_dir / "rollout_0.node-1.log").write_text("second node\n")
+    (log_dir / "rollout_0.backup.log").write_text("not an instance shard\n")
+    (log_dir / "rollout_bad.node-1.log").write_text("invalid worker ID\n")
+    (log_dir / "rollout_0.node-host.log").write_text("invalid node rank\n")
     (log_dir / "actor_0.log").write_text("unrelated\n")
 
     logs = scheduler._read_log_tail("rollout")
@@ -266,7 +271,21 @@ def test_read_log_tail_aggregates_worker_logs(tmp_path):
     assert "instance zero" in logs
     assert "rollout_1.log" in logs
     assert "instance one" in logs
+    assert "rollout_0.node-1.log" in logs
+    assert "second node" in logs
+    assert "not an instance shard" not in logs
+    assert "invalid worker ID" not in logs
+    assert "invalid node rank" not in logs
     assert "unrelated" not in logs
+
+
+def test_read_log_tail_includes_backend_only_shards(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    log_dir = Path(scheduler._log_path_of("rollout")).parent
+    (log_dir / "rollout_2.node-2.log").write_text("backend failure\n")
+    logs = scheduler._read_log_tail("rollout")
+    assert "rollout_2.node-2.log" in logs
+    assert "backend failure" in logs
 
 
 def test_prepare_worker_specs_expands_single_spec(tmp_path):
@@ -446,6 +465,39 @@ def test_launcher_worker_spec_rejects_custom_port_argument(cmd):
         )
 
 
+@pytest.mark.parametrize("role", ["actor", "rollout", "eval-rollout", "proxy-rollout"])
+def test_launcher_preserves_primary_instance_filename_and_merged_log(
+    tmp_path, monkeypatch, role
+):
+    launcher_cls = (
+        ray_scheduler.RayWorkerProcessLauncher.__ray_metadata__.modified_class
+    )
+    launcher = object.__new__(launcher_cls)
+    launcher.log_file = str(tmp_path / f"{role}.log")
+    launcher.merged_log = str(tmp_path / "merged.log")
+    launcher.host = "10.0.0.1"
+    launcher.worker_processes = {}
+    launcher._owner_pipe_reader = None
+    launcher._guard_status_files = {}
+    spec = {
+        "worker_id": f"{role}/3",
+        "role": role,
+        "gpu_devices": ["0"],
+        "cmd": ["fake-worker"],
+        "env": {},
+    }
+    monkeypatch.setattr(launcher, "_build_worker_spec", lambda **kwargs: spec)
+    run = Mock(return_value=Mock(poll=Mock(return_value=None)))
+    monkeypatch.setattr(ray_scheduler, "run_with_streaming_logs", run)
+    monkeypatch.setattr(ray_scheduler.time, "sleep", lambda _: None)
+
+    launcher.start_workers([{}])
+
+    assert run.call_args.args[1] == tmp_path / f"{role}_3.log"
+    assert run.call_args.args[2] == str(tmp_path / "merged.log")
+    assert run.call_args.args[3] == f"{role}_3"
+
+
 def test_launcher_actor_starts_and_stops_worker_processes(tmp_path, local_ray_cluster):
     """Test RayWorkerProcessLauncher as a real Ray actor."""
     launcher = ray_scheduler.RayWorkerProcessLauncher.options(
@@ -520,7 +572,15 @@ def test_launcher_actor_starts_and_stops_worker_processes(tmp_path, local_ray_cl
     ray.kill(launcher, no_restart=True)
 
 
-def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path):
+@pytest.mark.parametrize("host", ["worker-node", "10.0.0.2", "2001:db8::2"])
+@pytest.mark.parametrize("node_rank", [1, 2])
+@pytest.mark.parametrize(
+    "server_args", [{"node_rank": 1}, {"data_parallel_start_rank": 4, "headless": True}]
+)
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_backend_worker_launch_env_overrides_launcher_env(
+    monkeypatch, tmp_path, host, node_rank, server_args, backend
+):
     """Test backend launch uses role env while retaining node-local devices."""
     captured = {}
 
@@ -529,13 +589,23 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
         def build_server_env(base_env):
             return base_env.copy()
 
-    fake_vllm_remote = types.ModuleType("areal.engine.vllm_remote")
-    fake_vllm_remote.VLLMBackend = FakeVLLMBackend
-    monkeypatch.setitem(sys.modules, "areal.engine.vllm_remote", fake_vllm_remote)
+    module_name = f"areal.engine.{backend}_remote"
+    fake_backend = types.ModuleType(module_name)
+    setattr(
+        fake_backend,
+        "VLLMBackend" if backend == "vllm" else "SGLangBackend",
+        FakeVLLMBackend,
+    )
+    monkeypatch.setitem(sys.modules, module_name, fake_backend)
+
+    def build_cmd(args):
+        captured["server_args"] = args.copy()
+        return [f"fake-{backend}-server"]
+
     monkeypatch.setattr(
-        vLLMConfig,
+        vLLMConfig if backend == "vllm" else SGLangConfig,
         "build_cmd_from_args",
-        staticmethod(lambda _: ["fake-vllm-server"]),
+        staticmethod(build_cmd),
     )
 
     class FakeProcess:
@@ -573,14 +643,15 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
         device_control_env_var="ASCEND_RT_VISIBLE_DEVICES",
         env_vars=launcher_env,
         visible_devices=["4", "5"],
-        host="worker-node",
+        host=host,
         owner_fd=42,
     )
 
-    manager.start_backend_worker(
+    result = manager.start_backend_worker(
         group_key=("rollout/0", "rollout/0"),
-        backend="vllm",
-        server_args={"node_rank": 1},
+        backend=backend,
+        server_args=server_args,
+        node_rank=node_rank,
         env_overrides={
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:False",
             "ROLLOUT_ONLY": "1",
@@ -589,27 +660,34 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
     )
 
     assert captured["owner_fd"] == 42
-    assert captured["cmd"] == ["fake-vllm-server"]
+    assert captured["cmd"] == [f"fake-{backend}-server"]
     assert captured["env"]["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:False"
     assert captured["env"]["ACTOR_ONLY"] == "1"
     assert captured["env"]["ROLLOUT_ONLY"] == "1"
     assert captured["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
-    assert captured["log_file"] == tmp_path / "rollout_0.log"
+    assert captured["log_file"] == tmp_path / f"rollout_0.node-{node_rank}.log"
+    assert captured["log_file"].read_text() == (
+        f"Ray backend worker: worker=rollout/0 node_rank={node_rank} host={host}\n"
+    )
     assert captured["merged_log"] == str(tmp_path / "merged.log")
-    assert captured["role"] == "rollout_0"
+    assert captured["role"] == f"rollout_0.node-{node_rank}"
+    assert captured["server_args"] == server_args
+    assert result["key"] == (("rollout/0", "rollout/0"), backend, node_rank)
+    assert result["node_rank"] == node_rank
     assert launcher_env["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
 
 
 @pytest.mark.asyncio
-async def test_prepare_launch_server_forwards_rollout_env(monkeypatch):
+@pytest.mark.parametrize("node_local_dp", [False, True])
+async def test_prepare_launch_server_forwards_rollout_env(monkeypatch, node_local_dp):
     """Test multi-node backend workers receive the rollout scheduling env."""
 
     class FakeRemoteMethod:
         def __init__(self):
             self.calls = []
 
-        def remote(self, *args):
-            self.calls.append(args)
+        def remote(self, *args, node_rank):
+            self.calls.append((*args, node_rank))
 
             async def complete():
                 return {}
@@ -621,6 +699,7 @@ async def test_prepare_launch_server_forwards_rollout_env(monkeypatch):
             self.start_backend_worker = FakeRemoteMethod()
 
     secondary_launcher = FakeLauncher()
+    tertiary_launcher = FakeLauncher()
     rollout_env = {
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:False",
         "TORCH_COMPILE_DISABLE": "0",
@@ -634,7 +713,7 @@ async def test_prepare_launch_server_forwards_rollout_env(monkeypatch):
         ),
         role="rollout",
         task_index=0,
-        launchers=[object(), secondary_launcher],
+        launchers=[object(), secondary_launcher, tertiary_launcher],
         spec=SchedulingSpec(cpu=1, gpu=16, mem=1, env_vars=rollout_env),
     )
     coordinator = object.__new__(ray_scheduler.RayMultiNodeRolloutCoordinator)
@@ -642,7 +721,12 @@ async def test_prepare_launch_server_forwards_rollout_env(monkeypatch):
     coordinator._rollout_inference_backend = "vllm"
 
     async def fake_build_multi_node_server_args(worker_info, backend, server_args):
-        return ({**server_args, "node_rank": 0}, [{"node_rank": 1}])
+        rank_field = "data_parallel_start_rank" if node_local_dp else "node_rank"
+        stride = 4 if node_local_dp else 1
+        return (
+            {**server_args, rank_field: 0},
+            [{rank_field: stride}, {rank_field: 2 * stride}],
+        )
 
     monkeypatch.setattr(
         coordinator,
@@ -656,14 +740,20 @@ async def test_prepare_launch_server_forwards_rollout_env(monkeypatch):
         kwargs={"server_args": {"model": "test-model"}},
     )
 
-    assert result["server_args"] == {"model": "test-model", "node_rank": 0}
+    rank_field = "data_parallel_start_rank" if node_local_dp else "node_rank"
+    stride = 4 if node_local_dp else 1
+    assert result["server_args"] == {"model": "test-model", rank_field: 0}
     assert secondary_launcher.start_backend_worker.calls == [
         (
             ("rollout/0", "rollout/0"),
             "vllm",
-            {"node_rank": 1},
+            {rank_field: stride},
             rollout_env,
+            1,
         )
+    ]
+    assert tertiary_launcher.start_backend_worker.calls == [
+        (("rollout/0", "rollout/0"), "vllm", {rank_field: 2 * stride}, rollout_env, 2)
     ]
     forwarded_env = secondary_launcher.start_backend_worker.calls[0][3]
     assert forwarded_env is not rollout_env
