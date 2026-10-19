@@ -211,6 +211,13 @@ class VLLMBackend:
 
         metrics = response.get("metrics")
         timing = dict(metrics) if isinstance(metrics, dict) else {}
+        # The server response uses vLLM 0.26's scheduled-to-first-token TTFT.
+        # AReaL's engine/session timing historically includes queueing instead.
+        # Preserve both definitions rather than silently changing old metrics.
+        arrival_ttft_ms = timing.get("arrival_to_first_token_ms")
+        if isinstance(arrival_ttft_ms, int | float):
+            timing["scheduled_to_first_token_ms"] = timing.get("time_to_first_token_ms")
+            timing["time_to_first_token_ms"] = arrival_ttft_ms
         timing.update(
             {
                 "vllm_request_id": response.get("id") or response.get("request_id"),

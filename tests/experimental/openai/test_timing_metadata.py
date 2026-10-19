@@ -76,3 +76,32 @@ def test_concat_timing_path_records_tool_gap_and_session_bounds():
         tensor_dict["session_timings"][0]["session_tail_after_last_response_ms"]
         == 200.0
     )
+
+
+def test_request_metrics_survive_trajectory_diagnostic_export():
+    """Raw request observations must stay available outside training tensors."""
+    import json
+
+    interaction = _interaction(
+        "request-metrics",
+        [{"role": "user", "content": "test"}],
+        {"role": "assistant", "content": "done"},
+        request_started_at_ns=200_000_000,
+        request_finished_at_ns=300_000_000,
+    )
+    request_metrics = {
+        "vllm_request_id": "generate-request-1",
+        "server_addr": "127.0.0.1:8000",
+        "client_http_started_at_ns": 210_000_000,
+        "client_http_finished_at_ns": 290_000_000,
+        "mean_itl_ms": 12.5,
+        "scheduled_to_first_token_ms": 20.0,
+        "engine_first_token_ts_monotonic_s": 10.0,
+        "engine_last_token_ts_monotonic_s": 10.0125,
+    }
+    interaction.model_response.timing["vllm_requests"] = [request_metrics]
+
+    tensor_dict = interaction.to_tensor_dict()
+    exported = json.loads(json.dumps(tensor_dict["request_timings"][0]))
+
+    assert exported[0]["vllm_requests"] == [request_metrics]
