@@ -131,7 +131,7 @@ class TestFork:
     def test_fork_writes_instance_log_and_merged_prefix(
         self, mock_run, client, tmp_path, monkeypatch, role, worker_index
     ):
-        """Forked heads share the same instance log name as backend workers."""
+        """Forked heads retain their primary instance log names."""
         monkeypatch.setattr(guard_module._state, "fileroot", str(tmp_path))
         monkeypatch.setattr(f"{GUARD_APP}.getpass.getuser", lambda: "test-user")
         mock_run.return_value = _make_mock_process()

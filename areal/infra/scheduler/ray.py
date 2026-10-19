@@ -4,6 +4,7 @@ import asyncio
 import copy
 import getpass
 import os
+import re
 import shlex
 import struct
 import sys
@@ -134,7 +135,17 @@ class RayBackendWorkerProcessManager:
         backend: str,
         server_args: dict[str, Any],
         env_overrides: dict[str, str] | None = None,
+        *,
+        node_rank: int,
     ) -> dict[str, Any]:
+        # Physical node index within this rollout instance, independent of the
+        # inference backend's node/DP rank arguments.
+        if (
+            not isinstance(node_rank, int)
+            or isinstance(node_rank, bool)
+            or node_rank < 1
+        ):
+            raise ValueError("Backend node_rank must be a positive integer")
         server_args = server_args.copy()
         base_env = os.environ.copy()
         base_env.update(self.env_vars)
@@ -154,7 +165,6 @@ class RayBackendWorkerProcessManager:
         else:
             raise RuntimeError(f"Unsupported multi-node inference backend: {backend}")
 
-        node_rank = int(server_args.get("node_rank", 0))
         process_key = (group_key, backend, node_rank)
         old_process = self.backend_worker_processes.pop(process_key, None)
         if old_process is not None and old_process.poll() is None:
@@ -165,7 +175,15 @@ class RayBackendWorkerProcessManager:
         if self.visible_devices:
             env[self.device_control_env_var] = ",".join(self.visible_devices)
         worker_id = group_key[0]
-        log_file = _worker_log_path(self.log_file, worker_id)
+        instance_log = _worker_log_path(self.log_file, worker_id)
+        log_file = instance_log.with_name(
+            f"{instance_log.stem}.node-{node_rank}{instance_log.suffix}"
+        )
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("a") as stream:
+            stream.write(
+                f"Ray backend worker: worker={worker_id} node_rank={node_rank} host={self.host}\n"
+            )
         process = run_with_streaming_logs(
             cmd,
             log_file,
@@ -177,11 +195,16 @@ class RayBackendWorkerProcessManager:
         time.sleep(0.1)
         if process.poll() is not None:
             raise RuntimeError(
-                f"{backend} server node {server_args.get('node_rank')} exited "
+                f"{backend} server node {node_rank} exited "
                 f"immediately with code {process.returncode}\n{_read_log_tail(log_file)}"
             )
         self.backend_worker_processes[process_key] = process
-        return {"host": self.host, "pid": process.pid, "key": process_key}
+        return {
+            "host": self.host,
+            "pid": process.pid,
+            "key": process_key,
+            "node_rank": node_rank,
+        }
 
     def drain_worker_processes(
         self, group_key: tuple[str, str] | None = None
@@ -419,6 +442,8 @@ class RayWorkerProcessLauncher:
         backend: str,
         server_args: dict[str, Any],
         env_overrides: dict[str, str] | None = None,
+        *,
+        node_rank: int,
     ) -> dict[str, Any]:
         if self.backend_process_manager is None:
             self.backend_process_manager = RayBackendWorkerProcessManager(
@@ -432,7 +457,7 @@ class RayWorkerProcessLauncher:
                 owner_fd=self._owner_fd,
             )
         return self.backend_process_manager.start_backend_worker(
-            group_key, backend, server_args, env_overrides
+            group_key, backend, server_args, env_overrides, node_rank=node_rank
         )
 
     def _stop_processes(self, processes: list[tuple[str, Any]]) -> None:
@@ -784,10 +809,14 @@ class RayMultiNodeRolloutCoordinator:
         )
         refs = [
             launcher.start_backend_worker.remote(
-                backend_worker_group_key, backend, args, env_overrides
+                backend_worker_group_key,
+                backend,
+                args,
+                env_overrides,
+                node_rank=node_rank,
             )
-            for launcher, args in zip(
-                worker_info.launchers[1:], worker_args, strict=True
+            for node_rank, (launcher, args) in enumerate(
+                zip(worker_info.launchers[1:], worker_args, strict=True), start=1
             )
         ]
         try:
@@ -1016,7 +1045,10 @@ class RayScheduler(Scheduler):
         instance_logs = sorted(
             path
             for path in role_log.parent.glob(f"{prefix}*.log")
-            if path.stem.removeprefix(prefix).isdigit()
+            if re.fullmatch(
+                rf"{re.escape(prefix)}\d+(?:\.node-[1-9]\d*)?\.log",
+                path.name,
+            )
         )
         if not instance_logs:
             return _read_log_tail(str(role_log), lines=lines)
