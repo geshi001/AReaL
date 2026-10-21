@@ -470,6 +470,7 @@ class RayDcmiMonitorActor:
             interval_seconds=interval_seconds,
             host_ip=host_ip,
             node_id=node_id,
+            collect_host_metrics=True,
         )
         self._monitor.start()
 

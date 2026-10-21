@@ -197,6 +197,27 @@ class _FakeDcmiActor:
         self.stop = _RemoteMethod(lambda: None)
 
 
+def test_ray_dcmi_actor_enables_host_metrics(monkeypatch):
+    """Enable node CPU/DRAM telemetry only through the Ray monitor path."""
+    monitor = Mock()
+    factory = Mock(return_value=monitor)
+    monkeypatch.setattr(ray_scheduler, "NodeDcmiJsonlMonitor", factory)
+    actor_class = ray_scheduler.RayDcmiMonitorActor.__ray_metadata__.modified_class
+
+    actor = actor_class("node.jsonl", 10.0, "10.0.0.1", "node-1")
+
+    factory.assert_called_once_with(
+        "node.jsonl",
+        interval_seconds=10.0,
+        host_ip="10.0.0.1",
+        node_id="node-1",
+        collect_host_metrics=True,
+    )
+    monitor.start.assert_called_once_with()
+    actor.stop()
+    monitor.stop.assert_called_once_with()
+
+
 def test_dcmi_monitor_is_deduplicated_per_ray_node(tmp_path, monkeypatch):
     scheduler = _scheduler(tmp_path)
     scheduler.ray_device_resource = "NPU"
