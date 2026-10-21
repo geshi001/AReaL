@@ -100,6 +100,77 @@ def node_output_path(
     return Path(output_dir) / f"{host}__{node}.jsonl"
 
 
+class _HostMetricsReader:
+    """Read node-wide Linux counters, not process or cgroup usage."""
+
+    def __init__(self, proc_root: Path = Path("/proc")) -> None:
+        self._proc_root = proc_root
+        self._previous_cpu: tuple[list[int], int, int] | None = None
+
+    def _cpu(self) -> dict[str, Any]:
+        lines = (self._proc_root / "stat").read_text().splitlines()
+        fields = lines[0].split()
+        # guest and guest_nice are already included in user and nice.
+        counters = [int(value) for value in fields[1:9]]
+        count = sum(bool(re.match(r"^cpu\d+\s", line)) for line in lines)
+        if fields[0] != "cpu" or len(counters) != 8 or count == 0:
+            raise ValueError("Invalid /proc/stat CPU counters")
+        now_ns = time.monotonic_ns()
+        previous = self._previous_cpu
+        self._previous_cpu = (counters, now_ns, count)
+        result = {
+            "utilization_pct": None,
+            "iowait_pct": None,
+            "logical_cpu_count": count,
+            "window_seconds": None,
+        }
+        if previous is not None:
+            old, old_ns, old_count = previous
+            delta = [new - before for new, before in zip(counters, old, strict=True)]
+            total = sum(delta)
+            # Re-prime after counter resets or changes in CPU topology.
+            if count == old_count and min(delta) >= 0 and total > 0 and now_ns > old_ns:
+                result.update(
+                    utilization_pct=100.0 * (total - delta[3] - delta[4]) / total,
+                    iowait_pct=100.0 * delta[4] / total,
+                    window_seconds=(now_ns - old_ns) / 1e9,
+                )
+        return result
+
+    def _memory(self) -> dict[str, Any]:
+        fields = {}
+        for line in (self._proc_root / "meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                fields[key] = int(value.split()[0]) * 1024
+        total = fields["MemTotal"]
+        available = fields["MemAvailable"]
+        if total <= 0 or not 0 <= available <= total:
+            raise ValueError("Invalid /proc/meminfo memory counters")
+        used = total - available
+        return {
+            "total_bytes": total,
+            "available_bytes": available,
+            "used_bytes": used,
+            "utilization_pct": 100.0 * used / total,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"scope": "host"}
+        errors = {}
+        for name, read in (("cpu", self._cpu), ("memory", self._memory)):
+            try:
+                result[name] = read()
+            except Exception as exc:  # noqa: BLE001 - preserve other telemetry
+                result[name] = None
+                errors[name] = f"{type(exc).__name__}: {exc}"
+                if name == "cpu":
+                    self._previous_cpu = None
+        if errors:
+            result["errors"] = errors
+        return result
+
+
 class NodeDcmiJsonlMonitor:
     """Sample every physical Ascend chip on one node into one JSONL file."""
 
@@ -112,6 +183,7 @@ class NodeDcmiJsonlMonitor:
         node_id: str,
         hostname: str | None = None,
         reader: DcmiReader | None = None,
+        collect_host_metrics: bool = False,
     ) -> None:
         self.output_path = Path(output_path)
         self.interval_seconds = interval_seconds
@@ -119,6 +191,7 @@ class NodeDcmiJsonlMonitor:
         self.node_id = node_id
         self.hostname = hostname or socket.gethostname()
         self._reader = reader
+        self._host_reader = _HostMetricsReader() if collect_host_metrics else None
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._startup_error: BaseException | None = None
@@ -132,6 +205,8 @@ class NodeDcmiJsonlMonitor:
     def start(self) -> None:
         if self.is_alive:
             return
+        if self._host_reader is not None:
+            self._host_reader = _HostMetricsReader()
         self._stop_event.clear()
         self._ready_event.clear()
         self._startup_error = None
@@ -179,8 +254,11 @@ class NodeDcmiJsonlMonitor:
         sample_started_at_ns = time.time_ns()
         monotonic_started_at_ns = time.monotonic_ns()
         devices = reader.snapshot()
+        metrics = (
+            self._host_reader.snapshot() if self._host_reader is not None else None
+        )
         sample_finished_at_ns = time.time_ns()
-        return {
+        record = {
             "schema_version": 1,
             "sample_started_at_ns": sample_started_at_ns,
             "sample_finished_at_ns": sample_finished_at_ns,
@@ -190,6 +268,15 @@ class NodeDcmiJsonlMonitor:
             "node_id": self.node_id,
             "devices": devices,
         }
+        if metrics is not None:
+            record["host_metrics"] = metrics
+            if metrics.get("errors"):
+                self._warn(
+                    "Failed to sample host metrics on %s: %s",
+                    self.host_ip,
+                    metrics["errors"],
+                )
+        return record
 
     def _run(self) -> None:
         try:
