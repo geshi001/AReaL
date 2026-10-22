@@ -33,6 +33,7 @@ class StartSessionRequest(BaseModel):
     api_key: str | None = None  # Reuse a previously-issued key (refresh)
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
+    request_id: str | None = None  # Stable across retries of one session start.
 
 
 class StartSessionResponse(BaseModel):
@@ -102,8 +103,10 @@ class SessionData:
         session_id: str,
         processor_cache: ProcessorCallCache | None = None,
         processor_cache_group_id: str | None = None,
+        start_request_id: str | None = None,
     ):
         self.session_id = session_id
+        self.start_request_id = start_request_id
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
 
