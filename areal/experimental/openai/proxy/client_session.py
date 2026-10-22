@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from types import TracebackType
 from typing import TYPE_CHECKING
 
@@ -241,6 +242,7 @@ class OpenAIProxyClient:
                 task_id=self.task_id,
                 processor_cache_group_id=self._processor_cache_group_id,
                 processor_cache_group_size=self._processor_cache_group_size,
+                request_id=uuid.uuid4().hex,
             ),
             headers=self._admin_auth_headers(),
         )
