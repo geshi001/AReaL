@@ -590,7 +590,12 @@ class RayMultiNodeRolloutCoordinator:
         self.startup_timeout = startup_timeout
         rollout_config = getattr(exp_config, "rollout", None)
         self._rollout_inference_backend = (
-            ModelAllocation.from_str(rollout_config.backend, name="rollout").backend
+            ModelAllocation.from_str(
+                rollout_config.pd.decode.backend
+                if rollout_config.pd
+                else rollout_config.backend,
+                name="rollout",
+            ).backend
             if rollout_config is not None
             else None
         )
@@ -704,12 +709,15 @@ class RayMultiNodeRolloutCoordinator:
         server_args = kwargs.get("server_args")
         if not isinstance(server_args, dict) or len(worker_info.launchers) <= 1:
             return kwargs
-        if worker_info.role != "rollout" or self._rollout_inference_backend is None:
+        if (
+            worker_info.role not in ("rollout", "rollout-prefill")
+            or self._rollout_inference_backend is None
+        ):
             raise EngineCallError(
                 worker_info.worker.id,
                 "launch_server",
                 "Multi-node inference launch is only supported for rollout workers "
-                "with rollout.backend set to sglang or vllm.",
+                "with an sglang/vllm rollout backend (or a vLLM PD pool).",
             )
         backend = self._rollout_inference_backend
 

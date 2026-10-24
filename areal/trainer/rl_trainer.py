@@ -53,6 +53,12 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
+from areal.infra.pd import (
+    build_pd_server_args,
+    pd_weight_update_metas,
+    rollout_backend,
+    validate_pd,
+)
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.utils.concurrent import call_maybe_async
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
@@ -124,6 +130,7 @@ class PPOTrainer:
 
         self.config = config
         self._r3_moe_config: R3MoEConfig | None = None
+        validate_pd(config, training=True)
         self._awex_runtime = prepare_awex_runtime(config)
         self.processor, self.tokenizer = load_hf_processor_and_tokenizer(
             config.tokenizer_path
@@ -141,7 +148,7 @@ class PPOTrainer:
         # Parse per-engine allocations from config.
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
         self.rollout_alloc = ModelAllocation.from_str(
-            config.rollout.backend, name="rollout"
+            rollout_backend(config.rollout), name="rollout"
         )
         self._should_offload_rollout = self._is_actor_rollout_colocated(config)
         self._should_offload_actor = (
@@ -464,7 +471,11 @@ class PPOTrainer:
                 f"Invalid weight update mode: {self.config.actor.weight_update_mode}"
             )
 
-        self.actor.connect_engine(self.rollout, self.weight_update_meta)
+        self._pd_weight_update_metas = (
+            pd_weight_update_metas(config) if config.rollout.pd is not None else []
+        )
+        for meta in self._pd_weight_update_metas or [self.weight_update_meta]:
+            self.actor.connect_engine(self.rollout, meta)
 
         # Set up evaluation (skip in online mode)
         self.evaluator = Evaluator(config.evaluator, ft_spec)
@@ -503,13 +514,18 @@ class PPOTrainer:
             and self.recover_info is None
         ):
             initial_version = self.actor.get_version()
-            self.actor.update_weights(
-                self.weight_update_meta.with_version(initial_version)
-            )
+            self._update_rollout_weights(initial_version)
             self.rollout.set_version(initial_version)
 
         self._config_perf_tracer()
         self._apply_initial_offload_policy()
+
+    def _update_rollout_weights(self, version: int) -> None:
+        if not self._pd_weight_update_metas:
+            self.actor.update_weights(self.weight_update_meta.with_version(version))
+            return
+        for meta in self._pd_weight_update_metas:
+            self.actor.update_weights(meta.with_version(version))
 
     @staticmethod
     def _is_colocation(strategy: SchedulingStrategy | None) -> bool:
@@ -995,7 +1011,7 @@ class PPOTrainer:
                 # Use versioned path for weight updates
                 new_version = global_step + 1
                 versioned_meta = self.weight_update_meta.with_version(new_version)
-                self.actor.update_weights(versioned_meta)
+                self._update_rollout_weights(new_version)
                 if versioned_meta.colocate_mode:
                     actor_stats = self.actor.export_stats()
                     self._offload_model(self.actor, role="actor")
@@ -1322,9 +1338,13 @@ class PPOTrainer:
             role="rollout",
             server_args=server_args,
         )
+        if config.pd is not None:
+            init_kwargs["pd_server_args"] = build_pd_server_args(self.config)
         if is_eval:
             assert len(self.rollout.server_infos) > 0
             init_kwargs["server_infos"] = self.rollout.server_infos
+            if config.pd is not None:
+                init_kwargs["prefill_server_infos"] = self.rollout.prefill_server_infos
             init_kwargs["role"] = "eval-rollout"
         controller.initialize(**init_kwargs)
         return controller
