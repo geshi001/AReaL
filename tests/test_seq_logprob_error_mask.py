@@ -408,6 +408,7 @@ def test_nonreuse_minibatches_share_one_prefilter_forward(
     trainer.teachers = []
     trainer.train_dataloader = [None]
     trainer._requires_proxy_workflow.return_value = False
+    trainer._pd_weight_update_metas = []
     trainer.weight_update_meta.with_version.return_value.colocate_mode = False
     for role in ("actor", "critic", "ref", "teacher", "rollout"):
         setattr(trainer, f"_should_offload_{role}", False)

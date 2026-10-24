@@ -232,6 +232,8 @@ class WeightUpdateMeta:
 
     # Awex-specific fields
     meta_server_addr: str | None = None
+    # A PD update is one leg of a controller-owned, whole-fleet transaction.
+    pd_pool: Literal["prefill", "decode"] | None = None
     comm_backend: str | None = None
     weights_exchange_ipc_backend: str | None = None
     weights_comm_nccl_group_size: int = 1
