@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""PD configuration resolution and token-in/token-out transport.
+
+Workflow placement stays in RolloutController. This module only selects a
+physical P endpoint for an already placed D workflow and executes the two legs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import socket
+import uuid
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Literal
+
+from areal.api.alloc_mode import ModelAllocation
+from areal.api.cli_args import AwexConfig, InferenceEngineConfig, vLLMConfig
+from areal.api.io_struct import WeightUpdateMeta
+from areal.infra.utils.http import arequest_with_retry
+from areal.utils.environ import is_single_controller
+from areal.utils.network import find_free_ports
+
+PoolRole = Literal["prefill", "decode"]
+SESSION_KEY = "areal_pd_session_id"
+VERSION_HEADER = "X-Areal-Policy-Version"
+
+
+def rollout_backend(config: InferenceEngineConfig) -> str:
+    return config.pd.decode.backend if config.pd is not None else config.backend
+
+
+def pool_engine_config(
+    config: InferenceEngineConfig, role: PoolRole
+) -> InferenceEngineConfig:
+    return replace(config, backend=getattr(config.pd, role).backend, pd=None)
+
+
+def _merge(base: dict, overrides: dict) -> dict:
+    result = copy.deepcopy(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def pool_vllm_config(config, role: PoolRole) -> vLLMConfig:
+    values = asdict(config.vllm)
+    # vLLMConfig serializes these fields in __post_init__; undo that before
+    # merging, then construct exactly once so nested overrides remain usable.
+    for name in (
+        "compilation_config",
+        "additional_config",
+        "speculative_config",
+        "kv_transfer_config",
+    ):
+        if isinstance(values[name], str):
+            values[name] = json.loads(values[name])
+    return vLLMConfig(**_merge(values, getattr(config.rollout.pd, role).vllm))
+
+
+def pool_awex_config(config, role: PoolRole) -> AwexConfig:
+    return AwexConfig(
+        **_merge(asdict(config.awex), getattr(config.rollout.pd, role).awex)
+    )
+
+
+def pd_weight_update_metas(config) -> list[WeightUpdateMeta]:
+    metas = []
+    for role in ("prefill", "decode"):
+        values = asdict(pool_awex_config(config, role))
+        device_backend = values.pop("device_backend")
+        values["use_mindspeed"] = values["use_mindspeed"] or device_backend == "npu"
+        if values["weights_exchange_ipc_backend"] == "cuda":
+            values["weights_exchange_ipc_backend"] = "cpu"
+        meta = WeightUpdateMeta.from_awex(**values)
+        meta.pd_pool = role
+        metas.append(meta)
+    return metas
+
+
+def validate_pd(config, *, training: bool) -> None:
+    """Reject unsupported combinations before allocating any workers."""
+    rollout = config.rollout
+    if rollout.pd is None:
+        return
+    if not is_single_controller() or rollout._version != "v1":
+        raise ValueError("PD requires v1 single-controller mode")
+    if rollout.backend:
+        raise ValueError("With rollout.pd, specify backend in each pool only")
+    if rollout.pd.connector != "MooncakeConnectorV1":
+        raise ValueError("PD currently supports Ascend MooncakeConnectorV1 only")
+    if rollout.use_lora or rollout.return_routed_experts:
+        raise ValueError("PD does not yet support LoRA or routed-expert capture")
+    tensor_sizes = {}
+    cache_layouts = []
+    for role in ("prefill", "decode"):
+        alloc = ModelAllocation.from_str(getattr(rollout.pd, role).backend)
+        runtime = pool_vllm_config(config, role)
+        parallel = alloc.parallel
+        args = vLLMConfig.build_args(runtime, parallel.tp_size, parallel.pp_size)
+        tp = args["tensor_parallel_size"]
+        pp = args["pipeline_parallel_size"]
+        tensor_sizes[role] = tp
+        if (
+            alloc.backend != "vllm"
+            or parallel.cp_size != 1
+            or runtime.data_parallel_size * tp * pp
+            != parallel.tp_size * parallel.pp_size
+        ):
+            raise ValueError(f"PD {role}: allocation must match vLLM DP * TP * PP")
+        if pp != 1:
+            raise ValueError("PD currently requires PP=1 in both pools")
+        if runtime.speculative_config or runtime.kv_transfer_config:
+            raise ValueError(
+                "PD owns kv_transfer_config; speculative decoding is unsupported"
+            )
+        cache_layouts.append((runtime.model, runtime.dtype))
+    if cache_layouts[0] != cache_layouts[1]:
+        raise ValueError("PD pools must share model and dtype")
+    if tensor_sizes["prefill"] % tensor_sizes["decode"] != 0:
+        raise ValueError("PD requires prefill TP to be a multiple of decode TP")
+    if training:
+        if config.awex is None:
+            raise ValueError("PD training requires a shared awex configuration")
+        actor = config.actor
+        if (
+            actor._version != "v1"
+            or actor.weight_update_mode != "awex"
+            or ModelAllocation.from_str(actor.backend).backend != "megatron"
+            or actor.use_lora
+        ):
+            raise ValueError("PD training currently requires v1 Megatron + Awex")
+        for engine in (actor, rollout):
+            if engine.scheduling_strategy.type == "colocation":
+                raise ValueError("PD training currently requires separation")
+            for spec in engine.scheduling_spec:
+                if spec.env_vars.get("AWEX_DESTROY_PG_AFTER_UPDATE") != "1":
+                    raise ValueError(
+                        "PD requires AWEX_DESTROY_PG_AFTER_UPDATE=1 "
+                        "on actor and rollout workers"
+                    )
+        for role in ("prefill", "decode"):
+            awex = pool_awex_config(config, role)
+            if awex.comm_backend != "hccl" or awex.enable_colocate_mode:
+                raise ValueError("PD Awex requires non-colocated HCCL sessions")
+        if config.recover.mode != "disabled":
+            raise ValueError(
+                "PD checkpoint recovery is not yet supported; use recover.mode=disabled"
+            )
+
+
+def build_pd_server_args(config) -> dict[str, dict[str, Any]]:
+    runtimes = {role: pool_vllm_config(config, role) for role in ("prefill", "decode")}
+    result = {}
+    for role, runtime in runtimes.items():
+        alloc = ModelAllocation.from_str(getattr(config.rollout.pd, role).backend)
+        result[role] = vLLMConfig.build_args(
+            runtime,
+            tp_size=alloc.parallel.tp_size,
+            pp_size=alloc.parallel.pp_size,
+        )
+    topology = {
+        role: {
+            "dp_size": args["data_parallel_size"],
+            "tp_size": args["tensor_parallel_size"],
+        }
+        for role, args in result.items()
+    }
+    for role, args in result.items():
+        args["kv_transfer_config"] = {
+            "kv_connector": config.rollout.pd.connector,
+            "kv_role": "kv_producer" if role == "prefill" else "kv_consumer",
+            "kv_buffer_device": "npu",
+            "kv_connector_extra_config": topology,
+        }
+        if config.rollout.initial_weight_source == "actor":
+            args["load_format"] = "dummy"
+    return result
+
+
+def reserve_kv_ports(server_args: dict[str, Any]) -> list[socket.socket]:
+    """Allocate the connector's contiguous internal-DP handshake port range.
+
+    Called before multi-node arguments are cloned so every node of an instance
+    uses the same base port. Input is the unresolved dict from build_pd_server_args.
+    """
+    transfer = dict(server_args["kv_transfer_config"])
+    span = (
+        server_args["data_parallel_size"]
+        * server_args["tensor_parallel_size"]
+        * server_args["pipeline_parallel_size"]
+    )
+    for _ in range(100):
+        base = find_free_ports(1, port_range=(10000, 32768 - span))[0]
+        reserved = []
+        try:
+            for port in range(base, base + span):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                reserved.append(sock)
+                sock.bind(("0.0.0.0", port))
+        except OSError:
+            for sock in reserved:
+                sock.close()
+            continue
+        transfer["kv_port"] = base
+        server_args["kv_transfer_config"] = json.dumps(transfer)
+        return reserved
+    raise RuntimeError("Cannot allocate a contiguous PD KV handshake port range")
+
+
+@dataclass(frozen=True)
+class PDEndpoint:
+    address: str
+    dp_size: int
+
+
+@dataclass(frozen=True)
+class PDGenerationPlan:
+    prefill: PDEndpoint
+    prefill_dp_rank: int
+    decode: PDEndpoint
+    decode_dp_rank: int
+
+
+class PDTransport:
+    def __init__(self, prefill: list[PDEndpoint], decode: PDEndpoint):
+        self.prefill = prefill
+        self.decode = decode
+
+    def plan(self, session_id: str) -> PDGenerationPlan:
+        digest = hashlib.sha256(session_id.encode()).digest()
+        # All instances in the P pool share the same internal-DP configuration.
+        dp_size = self.prefill[0].dp_size
+        slot = int.from_bytes(digest[:8], "big") % (len(self.prefill) * dp_size)
+        instance, dp_rank = divmod(slot, dp_size)
+        return PDGenerationPlan(
+            self.prefill[instance],
+            dp_rank,
+            self.decode,
+            int.from_bytes(digest[8:16], "big") % self.decode.dp_size,
+        )
+
+    async def generate(
+        self,
+        *,
+        session,
+        payload: dict,
+        session_id: str,
+        version: int,
+        timeout: float,
+    ) -> dict:
+        plan = self.plan(session_id)
+        # Each partial segment is a fresh KV transfer, never reuse stale metadata.
+        request_id = uuid.uuid4().hex
+        # Token arrays are read-only; isolate only the parameters changed per leg.
+        prefill = {**payload, "sampling_params": dict(payload["sampling_params"])}
+        prefill["request_id"] = f"pd-p-{request_id}"
+        params = prefill["sampling_params"]
+        params.update(max_tokens=1, min_tokens=1)
+        params["extra_args"] = {
+            "kv_transfer_params": {
+                "do_remote_decode": True,
+                "do_remote_prefill": False,
+            }
+        }
+
+        async def send(endpoint: PDEndpoint, body: dict, dp_rank: int) -> dict:
+            return await arequest_with_retry(
+                session=session,
+                addr=endpoint.address,
+                endpoint="/inference/v1/generate",
+                payload=body,
+                headers={
+                    "X-data-parallel-rank": str(dp_rank),
+                    VERSION_HEADER: str(version),
+                },
+                max_retries=1,
+                timeout=timeout,
+            )
+
+        async with asyncio.timeout(timeout):
+            response = await send(plan.prefill, prefill, plan.prefill_dp_rank)
+            # A version fence aborts an old segment without submitting stale KV.
+            if response.get("areal_pd_stale"):
+                return response
+            transfer = response.get("kv_transfer_params")
+            if not transfer or not transfer["do_remote_prefill"]:
+                raise RuntimeError(
+                    "PD prefill did not return Mooncake KV transfer metadata"
+                )
+            decode = {**payload, "sampling_params": dict(payload["sampling_params"])}
+            decode["request_id"] = f"pd-d-{request_id}"
+            decode["sampling_params"]["extra_args"] = {"kv_transfer_params": transfer}
+            # P's one generated token is transport metadata, NOT training output.
+            result = await send(plan.decode, decode, plan.decode_dp_rank)
+            return result

@@ -51,7 +51,7 @@ class _FakeDeleteSession:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    def delete(self, url, *, json, timeout):
+    def delete(self, url, *, json, timeout, headers=None):
         self.requests.append((url, json, timeout))
         item = self.responses_or_errors.pop(0)
         if isinstance(item, BaseException):
