@@ -856,6 +856,16 @@ async def _call_client_create(
     if stream:
         kwargs["stream"] = True
 
+    # A session remains on the same P instance/internal-DP engine across turns.
+    # This is internal metadata, not part of the black-box agent's messages.
+    if getattr(_engine, "pd_enabled", False):
+        from areal.infra.pd import SESSION_KEY
+
+        kwargs["metadata"] = {
+            **(kwargs.get("metadata") or {}),
+            SESSION_KEY: f"{session_id}/{session_data.start_request_id}",
+        }
+
     try:
         client_kwargs: dict[str, Any] = {
             "areal_cache": session_data.completions,
