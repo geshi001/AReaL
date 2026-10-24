@@ -1433,10 +1433,40 @@ class RolloutController:
             )
 
     async def pause_generation(self):
+        if self.config.pd is not None:
+            # Freeze P admission, then drain its exports while D still accepts
+            # their KV. Closing D first strands P exports at the version fence.
+            # Both pools must be quiescent before either updates weights.
+            await self._prefill_rpc("pd_control", operation="freeze", max_retries=1)
+            await self._prefill_rpc(
+                "pd_control",
+                operation="quiesce",
+                timeout=self.config.request_timeout * 0.9,
+                http_timeout=self.config.request_timeout,
+                max_retries=1,
+            )
+            await self._collective_rpc_async(
+                "pd_control",
+                operation="quiesce",
+                timeout=self.config.request_timeout * 0.9,
+                http_timeout=self.config.request_timeout,
+                max_retries=1,
+            )
+            return
         await self._collective_rpc_async("pause_generation")
 
     async def continue_generation(self):
+        if self.config.pd is not None:
+            await self._prefill_rpc("continue_generation")
         await self._collective_rpc_async("continue_generation")
+
+    async def publish_pd_version(self, version: int) -> None:
+        await self._prefill_rpc(
+            "pd_control", operation="version", version=version, max_retries=1
+        )
+        await self._collective_rpc_async(
+            "pd_control", operation="version", version=version, max_retries=1
+        )
 
     def offload(self) -> None:
         """Offload rollout model memory on all inference workers."""
