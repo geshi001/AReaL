@@ -524,8 +524,16 @@ class PPOTrainer:
         if not self._pd_weight_update_metas:
             self.actor.update_weights(self.weight_update_meta.with_version(version))
             return
+        # One transaction: never let one pool resume on an old/new mixed fleet.
+        # A failed leg deliberately leaves both pools closed (no finally-resume).
+        call_maybe_async(self.rollout.pause_generation)
         for meta in self._pd_weight_update_metas:
             self.actor.update_weights(meta.with_version(version))
+        call_maybe_async(self.rollout.publish_pd_version, version)
+        self.rollout.set_version(version)
+        if self.eval_rollout is not None:
+            self.eval_rollout.set_version(version)
+        call_maybe_async(self.rollout.continue_generation)
 
     @staticmethod
     def _is_colocation(strategy: SchedulingStrategy | None) -> bool:
@@ -1022,9 +1030,12 @@ class PPOTrainer:
                 self.actor.set_version(new_version)
                 if self.critic is not None:
                     self.critic.set_version(new_version)
-                self.rollout.set_version(new_version)
-                if self.eval_rollout is not None:
-                    self.eval_rollout.set_version(new_version)
+                # The PD transaction already published physical and workflow
+                # versions before reopening admission; do not repeat its RPCs.
+                if not self._pd_weight_update_metas:
+                    self.rollout.set_version(new_version)
+                    if self.eval_rollout is not None:
+                        self.eval_rollout.set_version(new_version)
 
             with (
                 stats_tracker.record_timing("eval"),
