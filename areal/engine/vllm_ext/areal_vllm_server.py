@@ -6,7 +6,7 @@ import logging
 from http import HTTPStatus
 
 import uvloop
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, ORJSONResponse
 from vllm.entrypoints.launchers.api_server.entry import run_server
 from vllm.entrypoints.launchers.cli_args import (
@@ -52,8 +52,6 @@ logger.setLevel(logging.INFO)
 # Global event to control generation resume/pause
 _generation_run_event = asyncio.Event()
 _generation_run_event.set()  # Initially not paused
-
-
 class UpdateWeightsRequest(OpenAIBaseModel):
     # The model path with the new weights
     model_path: str

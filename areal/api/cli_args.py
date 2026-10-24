@@ -2192,6 +2192,12 @@ class vLLMConfig:
     enable_return_routed_experts: bool = False
     compilation_config: dict | None = None
     additional_config: dict | None = None
+    kv_transfer_config: dict | None = None
+    mamba_cache_mode: str | None = field(
+        default=None,
+        metadata={"choices": ["none", "all", "align"]},
+    )
+    no_disable_hybrid_kv_cache_manager: bool = False
     # Speculative decoding config passed through to vLLM's --speculative-config.
     # For Qwen3.5/3.6 MTP draft heads use e.g.
     # {"method": "mtp", "num_speculative_tokens": 3}. The head loads from the
@@ -2211,6 +2217,9 @@ class vLLMConfig:
 
         if self.speculative_config:
             self.speculative_config = json.dumps(self.speculative_config)
+
+        if self.kv_transfer_config:
+            self.kv_transfer_config = json.dumps(self.kv_transfer_config)
 
     @staticmethod
     def build_args(
@@ -2511,6 +2520,32 @@ class AwexConfig:
 
 
 @dataclass
+class PDPipelinePoolConfig:
+    """One PD pool; backend is required and dicts override shared vLLM/Awex config.
+
+    The allocation's DP counts external instances; its TP counts all devices
+    per instance. Runtime internal DP/TP are specified in ``vllm`` overrides.
+    """
+
+    backend: str = ""
+    vllm: dict[str, Any] = field(default_factory=dict)
+    awex: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PDConfig:
+    """Ascend Mooncake P/D pools for v1 single-controller separation (PP1).
+
+    Prefill TP must be a multiple of decode TP. Training currently requires
+    Megatron/Awex HCCL with one independent meta server per pool.
+    """
+
+    prefill: PDPipelinePoolConfig = field(default_factory=PDPipelinePoolConfig)
+    decode: PDPipelinePoolConfig = field(default_factory=PDPipelinePoolConfig)
+    connector: str = "MooncakeConnectorV1"
+
+
+@dataclass
 class AgentConfig:
     """Configuration for agent workflows and the experimental agent service controller.
 
@@ -2778,11 +2813,15 @@ class InferenceEngineConfig:
     )
     # Backend and parallelism (new per-engine config)
     backend: str = field(
-        default=MISSING,
+        default="",
         metadata={
             "help": "Backend and parallelism strategy. Must include an explicit backend prefix, "
-            "e.g. 'sglang:d4', 'vllm:d2t4'. Required."
+            "e.g. 'sglang:d4', 'vllm:d2t4'. Required unless pd pools are configured."
         },
+    )
+    pd: PDConfig | None = field(
+        default=None,
+        metadata={"help": "Optional separate prefill/decode vLLM pools (v1 only)."},
     )
     initial_weight_source: str = field(
         default="checkpoint",
