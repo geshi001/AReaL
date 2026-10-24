@@ -644,6 +644,7 @@ class RemotevLLMEngine(InferenceEngine):
         train_data_parallel_size: int | None = None,
         engine_rank: int | None = None,
         num_engines: int | None = None,
+        inference_only: bool = False,
     ):
         """Initialize the engine by discovering and connecting to servers."""
         if train_data_parallel_size is None:
@@ -656,7 +657,18 @@ class RemotevLLMEngine(InferenceEngine):
             train_data_parallel_size,
             engine_rank=engine_rank,
             num_engines=num_engines,
+            inference_only=inference_only,
         )
+
+    def configure_pd(self, prefill, decode) -> None:
+        self._engine.configure_pd(prefill, decode)
+
+    @property
+    def pd_enabled(self) -> bool:
+        return self._engine._pd_transport is not None
+
+    def prepare_pd_server_args(self, server_args: dict) -> dict:
+        return self._engine.prepare_pd_server_args(server_args)
 
     def destroy(self):
         """Destroy the engine and clean up resources."""

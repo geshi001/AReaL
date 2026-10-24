@@ -82,6 +82,8 @@ python3 train.py --config path/to/config.yaml actor.lr=1e-4 seed=42
 - [MegatronEngine Configuration](section-megatron-engine)
 - [MemoryProfiler Configuration](section-memory-profiler)
 - [MindSpeedEngine Configuration](section-mind-speed-engine)
+- [PD Configuration](section-pd)
+- [PDPipelinePool Configuration](section-pd-pipeline-pool)
 - [PerfTracer Configuration](section-perf-tracer)
 - [RejectionSampling Configuration](section-rejection-sampling)
 - [Scheduler Configuration](section-scheduler)
@@ -585,7 +587,8 @@ Configuration for inference servers, including offpolicyness control.
 | `abort_on_prompt_mismatch` | boolean                                             | `True`              | Stop training when an inference server refuses a prompt because its own rendering disagrees with the tokens sent for it. Such a refusal may indicate deployment or input-specific preprocessing divergence, so it can affect every rollout or only some class of them. Either way the affected rollouts are dropped and reported as ordinary rejections, which is why the default treats it as fatal. Set to false to drop the trajectory and carry on. |
 | `pause_grace_period`       | float                                               | `0.0`               | The grace period after calling /pause_generation. Wait until all requests have been dropped.                                                                                                                                                                                                                                                                                                                                                            |
 | `scheduling_spec`          | `tuple`                                             | **Required**        | inference engine schedule specs. Can accept 1 or 2 SchedulingSpec: if 1 spec provided, it's used for both worker and engine, engine is embedded in the worker; if 2 specs provided, first one is for worker, second one is for engine. Currently only used by the RolloutController.                                                                                                                                                                    |
-| `backend`                  | string                                              | **Required**        | Backend and parallelism strategy. Must include an explicit backend prefix, e.g. 'sglang:d4', 'vllm:d2t4'. Required.                                                                                                                                                                                                                                                                                                                                     |
+| `backend`                  | string                                              | `""`                | Backend and parallelism strategy. Must include an explicit backend prefix, e.g. 'sglang:d4', 'vllm:d2t4'. Required unless pd pools are configured.                                                                                                                                                                                                                                                                                                      |
+| `pd`                       | [`PDConfig`](section-pd) \| None                    | `None`              | Optional separate prefill/decode vLLM pools (v1 only).                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `initial_weight_source`    | string                                              | `"checkpoint"`      | Initial rollout weights: 'checkpoint' loads independently; 'actor' starts the rollout engine with dummy weights and syncs from the actor before the first rollout. Requires a non-disk weight update mode. **Choices:** `checkpoint`, `actor`                                                                                                                                                                                                           |
 | `scheduling_strategy`      | [`SchedulingStrategy`](section-scheduling-strategy) | **Required**        | The scheduling strategy of this InferenceEngine, either separation or colocation. Currently only used by the RolloutController.                                                                                                                                                                                                                                                                                                                         |
 | `use_lora`                 | boolean                                             | `False`             | Whether to use LoRA. Should be same as actors LORA option.                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -675,42 +678,45 @@ Configuration for vLLM runtime. Refer to:
 
 https://docs.vllm.ai/en/stable/api/index.html for detailed documentation.
 
-| Parameter                      | Type                   | Default                                                             | Description                                                                                                      |
-| ------------------------------ | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `model`                        | string                 | `""`                                                                | -                                                                                                                |
-| `seed`                         | integer                | `1`                                                                 | -                                                                                                                |
-| `skip_tokenizer_init`          | boolean                | `False`                                                             | -                                                                                                                |
-| `enforce_eager`                | boolean                | `False`                                                             | -                                                                                                                |
-| `dtype`                        | string                 | `"bfloat16"`                                                        | -                                                                                                                |
-| `distributed_executor_backend` | string                 | `"mp"`                                                              | -                                                                                                                |
-| `load_format`                  | string                 | `"auto"`                                                            | -                                                                                                                |
-| `max_num_batched_tokens`       | integer                | `2048`                                                              | -                                                                                                                |
-| `max_num_seqs`                 | integer                | `256`                                                               | -                                                                                                                |
-| `max_logprobs`                 | integer                | `20`                                                                | vLLM cap on returned log-probs. Auto-raised to gconfig.score_centering_top_k when score centering asks for more. |
-| `block_size`                   | integer                | `16`                                                                | -                                                                                                                |
-| `cpu_offload_gb`               | float                  | `0`                                                                 | -                                                                                                                |
-| `disable_sliding_window`       | boolean                | `True`                                                              | -                                                                                                                |
-| `max_model_len`                | integer \| None        | `32768`                                                             | -                                                                                                                |
-| `no_enable_chunked_prefill`    | boolean                | `False`                                                             | -                                                                                                                |
-| `no_enable_prefix_caching`     | boolean \| None        | `True`                                                              | -                                                                                                                |
-| `gpu_memory_utilization`       | float                  | `0.9`                                                               | -                                                                                                                |
-| `worker_extension_cls`         | string                 | `"areal.engine.vllm_ext.vllm_worker_extension.VLLMWorkerExtension"` | -                                                                                                                |
-| `enable_sleep_mode`            | boolean                | `False`                                                             | -                                                                                                                |
-| `uvicorn_log_level`            | string                 | `"warning"`                                                         | -                                                                                                                |
-| `gdn_prefill_backend`          | string \| None         | `None`                                                              | GDN prefill backend for hybrid models like Qwen3.5. **Choices:** `triton`, `flashinfer`                          |
-| `enable_lora`                  | boolean                | `False`                                                             | -                                                                                                                |
-| `max_lora_rank`                | integer                | `16`                                                                | -                                                                                                                |
-| `max_loras`                    | integer                | `8`                                                                 | -                                                                                                                |
-| `lora_modules`                 | list of string \| None | `None`                                                              | -                                                                                                                |
-| `data_parallel_size`           | integer                | `1`                                                                 | -                                                                                                                |
-| `tensor_parallel_size`         | integer \| None        | `None`                                                              | -                                                                                                                |
-| `pipeline_parallel_size`       | integer \| None        | `None`                                                              | -                                                                                                                |
-| `enable_expert_parallel`       | boolean                | `False`                                                             | -                                                                                                                |
-| `enable_return_routed_experts` | boolean                | `False`                                                             | -                                                                                                                |
-| `compilation_config`           | `dict` \| None         | `None`                                                              | -                                                                                                                |
-| `additional_config`            | `dict` \| None         | `None`                                                              | -                                                                                                                |
-| `speculative_config`           | `dict` \| None         | `None`                                                              | -                                                                                                                |
-| `no_async_scheduling`          | boolean                | `False`                                                             | -                                                                                                                |
+| Parameter                            | Type                   | Default                                                             | Description                                                                                                      |
+| ------------------------------------ | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `model`                              | string                 | `""`                                                                | -                                                                                                                |
+| `seed`                               | integer                | `1`                                                                 | -                                                                                                                |
+| `skip_tokenizer_init`                | boolean                | `False`                                                             | -                                                                                                                |
+| `enforce_eager`                      | boolean                | `False`                                                             | -                                                                                                                |
+| `dtype`                              | string                 | `"bfloat16"`                                                        | -                                                                                                                |
+| `distributed_executor_backend`       | string                 | `"mp"`                                                              | -                                                                                                                |
+| `load_format`                        | string                 | `"auto"`                                                            | -                                                                                                                |
+| `max_num_batched_tokens`             | integer                | `2048`                                                              | -                                                                                                                |
+| `max_num_seqs`                       | integer                | `256`                                                               | -                                                                                                                |
+| `max_logprobs`                       | integer                | `20`                                                                | vLLM cap on returned log-probs. Auto-raised to gconfig.score_centering_top_k when score centering asks for more. |
+| `block_size`                         | integer                | `16`                                                                | -                                                                                                                |
+| `cpu_offload_gb`                     | float                  | `0`                                                                 | -                                                                                                                |
+| `disable_sliding_window`             | boolean                | `True`                                                              | -                                                                                                                |
+| `max_model_len`                      | integer \| None        | `32768`                                                             | -                                                                                                                |
+| `no_enable_chunked_prefill`          | boolean                | `False`                                                             | -                                                                                                                |
+| `no_enable_prefix_caching`           | boolean \| None        | `True`                                                              | -                                                                                                                |
+| `gpu_memory_utilization`             | float                  | `0.9`                                                               | -                                                                                                                |
+| `worker_extension_cls`               | string                 | `"areal.engine.vllm_ext.vllm_worker_extension.VLLMWorkerExtension"` | -                                                                                                                |
+| `enable_sleep_mode`                  | boolean                | `False`                                                             | -                                                                                                                |
+| `uvicorn_log_level`                  | string                 | `"warning"`                                                         | -                                                                                                                |
+| `gdn_prefill_backend`                | string \| None         | `None`                                                              | GDN prefill backend for hybrid models like Qwen3.5. **Choices:** `triton`, `flashinfer`                          |
+| `enable_lora`                        | boolean                | `False`                                                             | -                                                                                                                |
+| `max_lora_rank`                      | integer                | `16`                                                                | -                                                                                                                |
+| `max_loras`                          | integer                | `8`                                                                 | -                                                                                                                |
+| `lora_modules`                       | list of string \| None | `None`                                                              | -                                                                                                                |
+| `data_parallel_size`                 | integer                | `1`                                                                 | -                                                                                                                |
+| `tensor_parallel_size`               | integer \| None        | `None`                                                              | -                                                                                                                |
+| `pipeline_parallel_size`             | integer \| None        | `None`                                                              | -                                                                                                                |
+| `enable_expert_parallel`             | boolean                | `False`                                                             | -                                                                                                                |
+| `enable_return_routed_experts`       | boolean                | `False`                                                             | -                                                                                                                |
+| `compilation_config`                 | `dict` \| None         | `None`                                                              | -                                                                                                                |
+| `additional_config`                  | `dict` \| None         | `None`                                                              | -                                                                                                                |
+| `kv_transfer_config`                 | `dict` \| None         | `None`                                                              | -                                                                                                                |
+| `mamba_cache_mode`                   | string \| None         | `None`                                                              | - **Choices:** `none`, `all`, `align`                                                                            |
+| `no_disable_hybrid_kv_cache_manager` | boolean                | `False`                                                             | -                                                                                                                |
+| `speculative_config`                 | `dict` \| None         | `None`                                                              | -                                                                                                                |
+| `no_async_scheduling`                | boolean                | `False`                                                             | -                                                                                                                |
 
 (section-train-dataset)=
 
@@ -1284,6 +1290,36 @@ added below
 | `moe_aux_loss_coeff`                | float   | `0.0`                | -                                                                                                                                                                                       |
 | `moe_router_load_balancing_type`    | string  | `"aux_loss"`         | -                                                                                                                                                                                       |
 | `moe_token_dispatcher_type`         | string  | `"alltoall"`         | NPU token dispatcher for MindSpeed patches and model execution. Only 'alltoall' is supported on NPU.                                                                                    |
+
+(section-pd)=
+
+## PD Configuration
+
+Ascend Mooncake P/D pools for v1 single-controller separation (PP1).
+
+Prefill TP must be a multiple of decode TP. Training currently requires Megatron/Awex
+HCCL with one independent meta server per pool.
+
+| Parameter   | Type                                               | Default                 | Description |
+| ----------- | -------------------------------------------------- | ----------------------- | ----------- |
+| `prefill`   | [`PDPipelinePoolConfig`](section-pd-pipeline-pool) | **Required**            | -           |
+| `decode`    | [`PDPipelinePoolConfig`](section-pd-pipeline-pool) | **Required**            | -           |
+| `connector` | string                                             | `"MooncakeConnectorV1"` | -           |
+
+(section-pd-pipeline-pool)=
+
+## PDPipelinePool Configuration
+
+One PD pool; backend is required and dicts override shared vLLM/Awex config.
+
+The allocation's DP counts external instances; its TP counts all devices per instance.
+Runtime internal DP/TP are specified in `vllm` overrides.
+
+| Parameter | Type   | Default      | Description |
+| --------- | ------ | ------------ | ----------- |
+| `backend` | string | `""`         | -           |
+| `vllm`    | `dict` | **Required** | -           |
+| `awex`    | `dict` | **Required** | -           |
 
 (section-perf-tracer)=
 

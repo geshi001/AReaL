@@ -6,6 +6,7 @@ import asyncio
 import os
 import random
 import shutil
+import socket
 import subprocess
 import time
 import uuid
@@ -41,6 +42,7 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.pd import SESSION_KEY, PDEndpoint, PDTransport
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import arequest_with_retry, get_default_connector
 from areal.infra.utils.launcher import wait_llm_server_addrs
@@ -534,6 +536,8 @@ class RemoteInfEngine(InferenceEngine):
         self._initialized = False
         self._proxy_gateway_addr: str | None = None
         self.local_server_processes: list[LocalInfServerInfo] = []
+        self._pd_transport: PDTransport | None = None
+        self._pd_reserved_ports: list[socket.socket] = []
 
     def _wait_for_server(self, address: str, process: subprocess.Popen | None = None):
         """Wait for a server to become healthy."""
@@ -590,6 +594,7 @@ class RemoteInfEngine(InferenceEngine):
         train_data_parallel_size: int | None = None,
         engine_rank: int | None = None,
         num_engines: int | None = None,
+        inference_only: bool = False,
     ):
         """Initialize the engine by discovering and connecting to servers.
 
@@ -658,18 +663,35 @@ class RemoteInfEngine(InferenceEngine):
         self.server_idx = random.randint(0, len(self.addresses) - 1)
         self.logger.info("Servers are all ready!")
 
-        self.workflow_executor = WorkflowExecutor(
-            config=self.config,
-            inference_engine=self,
-        )
-        self.workflow_executor.initialize(
-            logger=self.logger, train_data_parallel_size=train_data_parallel_size
-        )
+        if not inference_only:
+            self.workflow_executor = WorkflowExecutor(
+                config=self.config,
+                inference_engine=self,
+            )
+            self.workflow_executor.initialize(
+                logger=self.logger, train_data_parallel_size=train_data_parallel_size
+            )
         self._initialized = True
+
+    def configure_pd(self, prefill: list[PDEndpoint], decode: PDEndpoint) -> None:
+        self._pd_transport = PDTransport(prefill, decode)
+
+    def prepare_pd_server_args(self, server_args: dict[str, Any]) -> dict[str, Any]:
+        from areal.infra.pd import reserve_kv_ports
+
+        self._release_pd_ports()
+        self._pd_reserved_ports = reserve_kv_ports(server_args)
+        return server_args
+
+    def _release_pd_ports(self) -> None:
+        for sock in self._pd_reserved_ports:
+            sock.close()
+        self._pd_reserved_ports = []
 
     def destroy(self):
         """Destroy the engine and clean up resources."""
         self._initialized = False
+        self._release_pd_ports()
         if self._workflow_executor is not None:
             self._workflow_executor.destroy()
         if len(self.local_server_processes) > 0:
@@ -1118,7 +1140,10 @@ class RemoteInfEngine(InferenceEngine):
         accumulated_topk_logps = []
 
         # A single "rid" shares the same server to allow KV cache reuse
-        if req.rid in self.rid_to_address:
+        pd_transport = self._pd_transport
+        if pd_transport is not None:
+            server_addr = pd_transport.decode.address
+        elif req.rid in self.rid_to_address:
             server_addr = self.rid_to_address[req.rid]
         else:
             server_addr = self.choose_server()
@@ -1158,15 +1183,32 @@ class RemoteInfEngine(InferenceEngine):
             )
 
             # Loop until the generation is complete
-            result = await arequest_with_retry(
-                session=session,
-                addr=server_addr,
-                endpoint=http_req.endpoint,
-                payload=http_req.payload,
-                method=http_req.method,
-                max_retries=self.config.request_retries,
-                timeout=self.config.request_timeout,
-            )
+            if pd_transport is not None:
+                context = workflow_context.get()
+                session_id = req.metadata.get(SESSION_KEY)
+                if session_id is None:
+                    session_id = (
+                        f"{self.engine_id}/{context.is_eval}/{context.task_id}/{context.sample_idx}"
+                        if context.task_id is not None
+                        else req.rid
+                    )
+                result = await pd_transport.generate(
+                    session=session,
+                    payload=http_req.payload,
+                    session_id=session_id,
+                    version=request_version,
+                    timeout=self.config.request_timeout,
+                )
+            else:
+                result = await arequest_with_retry(
+                    session=session,
+                    addr=server_addr,
+                    endpoint=http_req.endpoint,
+                    payload=http_req.payload,
+                    method=http_req.method,
+                    max_retries=self.config.request_retries,
+                    timeout=self.config.request_timeout,
+                )
 
             # Assert response is JSON dict (not text/binary from error pages)
             if not isinstance(result, dict):
@@ -1697,7 +1739,9 @@ class RemoteInfEngine(InferenceEngine):
         onload_req = self.backend.get_onload_request(tags=tags)
         self._run_request_on_all_servers(onload_req)
 
-    def _run_request_on_all_servers(self, req: HttpRequest):
+    def _run_request_on_all_servers(
+        self, req: HttpRequest, max_retries: int | None = None
+    ):
         async def _fn():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
@@ -1713,7 +1757,9 @@ class RemoteInfEngine(InferenceEngine):
                             endpoint=req.endpoint,
                             payload=req.payload,
                             method=req.method,
-                            max_retries=self.config.request_retries,
+                            max_retries=max_retries
+                            if max_retries is not None
+                            else self.config.request_retries,
                             timeout=self.config.request_timeout,
                         )
                     )
@@ -1725,6 +1771,9 @@ class RemoteInfEngine(InferenceEngine):
         """Launch a local inference server."""
         server_args["host"] = gethostip()
         server_args["port"] = find_free_ports(1)[0]
+        # Hold the connector range until the server's API port is allocated,
+        # otherwise that API port could collide with our own connector ports.
+        self._release_pd_ports()
         launch_reference = self.backend.launch_server(server_args)
 
         address = format_hostport(server_args["host"], server_args["port"])

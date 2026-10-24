@@ -1,0 +1,636 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only contracts for the initial single-controller PD path.
+
+These tests do not launch vLLM, Ray, Awex, or a sandbox. Hardware validation of
+Mooncake transfer, APC and weight refresh remains a separate integration task.
+"""
+
+import asyncio
+import copy
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from omegaconf import OmegaConf
+
+from areal.api.cli_args import (
+    AgentConfig,
+    AwexConfig,
+    InferenceEngineConfig,
+    PDConfig,
+    PDPipelinePoolConfig,
+    SchedulingSpec,
+    SchedulingStrategy,
+    vLLMConfig,
+)
+from areal.infra.controller.rollout_controller import RolloutController
+from areal.infra.pd import (
+    VERSION_HEADER,
+    PDEndpoint,
+    PDTransport,
+    build_pd_server_args,
+    pd_weight_update_metas,
+    pool_vllm_config,
+    reserve_kv_ports,
+    rollout_backend,
+    validate_pd,
+)
+from areal.utils.awex_runtime import AwexRuntimeHandle, prepare_awex_runtime
+
+
+@pytest.mark.parametrize("replicas", [1, 3])
+@pytest.mark.asyncio
+async def test_pd_proxy_replicas_keep_decode_mapping_and_group_routing(
+    pd_config, replicas
+):
+    """CPU sharding preserves each group's D endpoint and session proxy."""
+    pd_config.rollout.agent = AgentConfig(
+        agent_cls_path="test.Agent", proxy_replicas_per_worker=replicas
+    )
+    scheduler = Mock()
+    roles = {}
+    all_started = asyncio.Event()
+
+    async def fork(job, command):
+        assert job.replicas == 2
+        assert job.scheduling_strategy.target == "rollout"
+        port_base = 10000 + 2 * len(roles)
+        roles[job.role] = [
+            SimpleNamespace(
+                id=f"{job.role}/{i}", ip="127.0.0.1", worker_ports=[port_base + i]
+            )
+            for i in range(2)
+        ]
+        if len(roles) == replicas:
+            all_started.set()
+        # A serial startup cannot pass this barrier.
+        await asyncio.wait_for(all_started.wait(), timeout=2)
+        return [w.id for w in roles[job.role]]
+
+    scheduler.async_fork_workers = AsyncMock(side_effect=fork)
+    scheduler.get_workers.side_effect = lambda role: roles[role]
+    scheduler.create_engine = AsyncMock()
+    scheduler.async_call_engine = AsyncMock()
+    controller = RolloutController(
+        SimpleNamespace(__module__="test", __name__="Engine"),
+        pd_config.rollout,
+        scheduler,
+    )
+    controller._worker_role = "rollout"
+    controller.server_infos = [
+        SimpleNamespace(host=f"d{i}", port=8000) for i in range(2)
+    ]
+    controller.prefill_server_infos = [SimpleNamespace(host="p0", port=8000)]
+    controller._pd_server_args = build_pd_server_args(pd_config)
+    await controller._async_start_proxy()
+    controller._proxy_started = True
+    assert len(controller.proxy_workers) == 2 * replicas
+    calls = scheduler.async_call_engine.await_args_list
+    assert [c.kwargs["addr"] for c in calls if c.kwargs["method"] == "initialize"] == [
+        "d0:8000",
+        "d1:8000",
+    ] * replicas
+    assert [
+        c.kwargs["decode"].address
+        for c in calls
+        if c.kwargs["method"] == "configure_pd"
+    ] == ["d0:8000", "d1:8000"] * replicas
+    for _ in range(2):
+        for slot in range(replicas):
+            for rank in range(2):
+                assert controller._choose_proxy_addr(rank) == (
+                    f"http://127.0.0.1:{10000 + 2 * slot + rank}"
+                )
+    scheduler.async_call_engine.reset_mock()
+    await controller._proxy_collective_rpc_async("set_version", 2)
+    assert [
+        c.kwargs["worker_id"] for c in scheduler.async_call_engine.await_args_list
+    ] == [w.id for w in controller.proxy_workers]
+    controller._delete_proxy_workers()
+    assert [c.kwargs["role"] for c in scheduler.delete_workers.call_args_list] == list(
+        roles
+    )
+    assert not controller.proxy_workers and not controller.proxy_addrs
+
+
+def test_proxy_partial_startup_cleans_all_created_roles(pd_config):
+    """Failed startup must not leak earlier CPU forks or the failing role."""
+    pd_config.rollout.agent = AgentConfig(
+        agent_cls_path="test.Agent", proxy_replicas_per_worker=3
+    )
+    scheduler = Mock()
+    finished = set()
+
+    async def fork(job, command):
+        if job.role == "proxy-rollout-1":
+            raise RuntimeError("fork failed")
+        await asyncio.sleep(0.01)
+        finished.add(job.role)
+        return []
+
+    scheduler.async_fork_workers = AsyncMock(side_effect=fork)
+    scheduler.get_workers.return_value = []
+
+    def delete(**kwargs):
+        assert finished == {"proxy-rollout", "proxy-rollout-2"}
+
+    scheduler.delete_workers.side_effect = delete
+    controller = RolloutController(Mock(), pd_config.rollout, scheduler)
+    controller._worker_role = "rollout"
+    controller.server_infos = [SimpleNamespace(host="d", port=8000)]
+    with pytest.raises(RuntimeError, match="fork failed"):
+        controller.start_proxy()
+    assert [c.kwargs["role"] for c in scheduler.delete_workers.call_args_list] == [
+        "proxy-rollout",
+        "proxy-rollout-1",
+        "proxy-rollout-2",
+    ]
+    assert not controller._proxy_started and not controller._created_proxy_roles
+
+
+@pytest.mark.parametrize("monitored", [False, True])
+@pytest.mark.parametrize("role", ["rollout", "eval-rollout"])
+def test_pd_monitors_both_pools_and_releases_subscriptions(
+    pd_config, monkeypatch, monitored, role
+):
+    scheduler = Mock()
+    roles = [role, f"{role}-prefill"] if role == "rollout" else [role]
+    stops = [Mock() if monitored else None for _ in roles]
+    scheduler.monitor_worker_failures.side_effect = stops
+    controller = RolloutController(Mock(), pd_config.rollout, scheduler)
+    controller._async_initialize_pd = AsyncMock()
+    controller._async_initialize = AsyncMock()
+    controller._configure_pd_clients = AsyncMock()
+    controller._start_callback_server = Mock()
+    monkeypatch.setattr(
+        "areal.infra.controller.rollout_controller.BatchTaskDispatcher.initialize",
+        Mock(),
+    )
+    monkeypatch.setattr(
+        "areal.infra.controller.rollout_controller.BatchTaskDispatcher.destroy", Mock()
+    )
+    reused_servers = (
+        {"server_infos": [Mock()], "prefill_server_infos": [Mock()]}
+        if role == "eval-rollout"
+        else {}
+    )
+    controller.initialize(
+        role, pd_server_args=build_pd_server_args(pd_config), **reused_servers
+    )
+    try:
+        calls = scheduler.monitor_worker_failures.call_args_list
+        assert [call.args[0] for call in calls] == roles
+        if monitored:
+            controller.dispatcher.fail_fast = Mock()
+            error = RuntimeError("producer exited")
+            calls[-1].args[1](error)
+            controller.dispatcher.fail_fast.assert_called_once_with(error)
+            with pytest.raises(RuntimeError, match="producer exited"):
+                asyncio.run(controller._collective_rpc_async("pause_generation"))
+        else:
+            assert controller._stop_worker_monitor is None
+    finally:
+        controller.destroy()
+    if monitored:
+        for stop in stops:
+            stop.assert_called_once()
+
+
+@pytest.fixture
+def pd_config(monkeypatch):
+    """An asymmetric 2P/28D configuration using 8 inference + 4 actor nodes."""
+    monkeypatch.delenv("AREAL_SPMD_MODE", raising=False)
+    spec = SchedulingSpec(env_vars={"AWEX_DESTROY_PG_AFTER_UPDATE": "1"})
+    rollout = InferenceEngineConfig(
+        pd=PDConfig(
+            prefill=PDPipelinePoolConfig(
+                backend="vllm:d2t8",
+                vllm={
+                    "data_parallel_size": 2,
+                    "tensor_parallel_size": 4,
+                    "enforce_eager": True,
+                    "compilation_config": None,
+                },
+                awex={"meta_server_addr": "p-meta:10001"},
+            ),
+            decode=PDPipelinePoolConfig(
+                backend="vllm:d28t4",
+                vllm={"data_parallel_size": 2, "tensor_parallel_size": 2},
+                awex={"meta_server_addr": "d-meta:10002"},
+            ),
+        ),
+        scheduling_spec=(spec,),
+    )
+    return SimpleNamespace(
+        rollout=rollout,
+        vllm=vLLMConfig(
+            model="test-model",
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+        ),
+        awex=AwexConfig(device_backend="npu", comm_backend="hccl"),
+        actor=SimpleNamespace(
+            backend="megatron:d2p4t2c4",
+            _version="v1",
+            use_lora=False,
+            weight_update_mode="awex",
+            scheduling_strategy=SchedulingStrategy(),
+            scheduling_spec=(spec,),
+        ),
+        recover=SimpleNamespace(mode="disabled"),
+    )
+
+
+def test_pd_pool_resolution_preserves_common_config_and_explicit_null(pd_config):
+    """P can be eager while D inherits graph mode without mutating defaults."""
+    original = copy.deepcopy(pd_config.vllm)
+    validate_pd(pd_config, training=True)
+    args = build_pd_server_args(pd_config)
+    assert rollout_backend(pd_config.rollout) == "vllm:d28t4"
+    assert args["prefill"]["compilation_config"] is None
+    assert args["prefill"]["enforce_eager"] is True
+    assert (
+        json.loads(args["decode"]["compilation_config"])["cudagraph_mode"]
+        == "FULL_DECODE_ONLY"
+    )
+    assert args["prefill"]["kv_transfer_config"]["kv_role"] == "kv_producer"
+    assert args["decode"]["kv_transfer_config"]["kv_role"] == "kv_consumer"
+    assert args["decode"]["kv_transfer_config"]["kv_connector_extra_config"] == {
+        "prefill": {"dp_size": 2, "tp_size": 4},
+        "decode": {"dp_size": 2, "tp_size": 2},
+    }
+    assert pd_config.vllm == original
+    assert pool_vllm_config(pd_config, "prefill").tensor_parallel_size == 4
+
+
+def test_pd_config_supports_structured_yaml_roundtrip(pd_config):
+    """PD pools and vLLM cache options must survive the real config parser."""
+    config = OmegaConf.merge(
+        OmegaConf.structured(InferenceEngineConfig),
+        OmegaConf.to_container(OmegaConf.structured(pd_config.rollout)),
+    )
+    rollout = OmegaConf.to_object(config)
+    assert rollout.pd.prefill.backend == "vllm:d2t8"
+    assert rollout.pd.decode.vllm["data_parallel_size"] == 2
+    vllm = OmegaConf.merge(
+        OmegaConf.structured(vLLMConfig),
+        {"model": "test-model", "mamba_cache_mode": "align"},
+    )
+    assert OmegaConf.to_object(vllm).mamba_cache_mode == "align"
+
+
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("allocation", "allocation must match"),
+        ("pipeline", "PP=1"),
+        ("transport", "Megatron.*Awex"),
+        ("destroy", "AWEX_DESTROY_PG_AFTER_UPDATE"),
+    ],
+)
+def test_pd_validation_rejects_unsupported_config_before_launch(pd_config, case, match):
+    """Unsupported physical layouts and update protocols fail before allocation."""
+    if case == "allocation":
+        pd_config.rollout.pd.prefill.vllm["tensor_parallel_size"] = 2
+    elif case == "pipeline":
+        pd_config.rollout.pd.prefill.vllm.update(
+            tensor_parallel_size=2, pipeline_parallel_size=2
+        )
+    elif case == "transport":
+        pd_config.actor.weight_update_mode = "xccl"
+    else:
+        pd_config.rollout.scheduling_spec[0].env_vars.clear()
+    with pytest.raises(ValueError, match=match):
+        validate_pd(pd_config, training=True)
+
+
+def test_pd_awex_metadata_isolates_pool_sessions_and_receiver_namespaces(pd_config):
+    """Heterogeneous pools never register readers with the same meta server."""
+    prefill, decode = pd_weight_update_metas(pd_config)
+    assert (prefill.pd_pool, prefill.meta_server_addr) == ("prefill", "p-meta:10001")
+    assert (decode.pd_pool, decode.meta_server_addr) == ("decode", "d-meta:10002")
+    assert prefill.comm_backend == decode.comm_backend == "hccl"
+    assert prefill.with_version(7).pd_pool == "prefill"
+
+
+def test_pd_pool_limits_do_not_override_connector_block_size_support(pd_config):
+    """Engine capacity and connector-supported block ratios need not be equal."""
+    pd_config.rollout.pd.prefill.vllm["max_model_len"] = 131072
+    pd_config.rollout.pd.decode.vllm["max_model_len"] = 65536
+    pd_config.rollout.pd.prefill.vllm["block_size"] = 32
+    pd_config.rollout.pd.decode.vllm["block_size"] = 16
+    validate_pd(pd_config, training=True)
+    args = build_pd_server_args(pd_config)
+    assert args["prefill"]["max_model_len"] == 131072
+    assert args["decode"]["max_model_len"] == 65536
+    assert args["prefill"]["block_size"] == 32
+    assert args["decode"]["block_size"] == 16
+
+
+def test_pd_kv_ports_reserve_the_entire_dp_tp_span(monkeypatch):
+    """Ascend handshake offsets cover every TP rank, not just each DP rank."""
+    sockets = [Mock() for _ in range(8)]
+    factory = Mock(side_effect=sockets)
+    monkeypatch.setattr("areal.infra.pd.socket.socket", factory)
+    monkeypatch.setattr(
+        "areal.infra.pd.find_free_ports", lambda count, **kwargs: [20000]
+    )
+    args = {
+        "data_parallel_size": 2,
+        "tensor_parallel_size": 4,
+        "pipeline_parallel_size": 1,
+        "kv_transfer_config": {"kv_role": "kv_producer"},
+    }
+    reserved = reserve_kv_ports(args)
+    assert reserved == sockets
+    assert json.loads(args["kv_transfer_config"])["kv_port"] == 20000
+    for offset, sock in enumerate(sockets):
+        sock.bind.assert_called_once_with(("0.0.0.0", 20000 + offset))
+        sock.close.assert_not_called()
+
+
+def test_pd_auto_meta_servers_are_independently_owned(pd_config, monkeypatch):
+    """Closing the runtime closes both holders, not just Awex's last singleton."""
+    monkeypatch.setenv("AWEX_META_SERVER_ADDR", "legacy-meta:9000")
+    for role in ("prefill", "decode"):
+        getattr(pd_config.rollout.pd, role).awex["meta_server_addr"] = "auto"
+    p = AwexRuntimeHandle(meta_server_addr="p-meta:1")
+    d = AwexRuntimeHandle(meta_server_addr="d-meta:2")
+    p.close = Mock()
+    d.close = Mock()
+    monkeypatch.setattr(
+        "areal.utils.awex_runtime._start_pd_meta_server", Mock(side_effect=[p, d])
+    )
+    handle = prepare_awex_runtime(pd_config)
+    assert handle.pools == {"prefill": p, "decode": d}
+    assert pd_config.rollout.pd.prefill.awex["meta_server_addr"] == "p-meta:1"
+    assert pd_config.rollout.pd.decode.awex["meta_server_addr"] == "d-meta:2"
+    handle.close()
+    p.close.assert_called_once()
+    d.close.assert_called_once()
+
+
+def test_pd_auto_meta_start_failure_cleans_up_without_publishing_dead_address(
+    pd_config, monkeypatch
+):
+    """A failed second pool must leave a retryable config and stop the first."""
+    for role in ("prefill", "decode"):
+        getattr(pd_config.rollout.pd, role).awex["meta_server_addr"] = "auto"
+    p = AwexRuntimeHandle(meta_server_addr="p-meta:1")
+    p.close = Mock()
+    monkeypatch.setattr(
+        "areal.utils.awex_runtime._start_pd_meta_server",
+        Mock(side_effect=[p, RuntimeError("failed")]),
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        prepare_awex_runtime(pd_config)
+    p.close.assert_called_once()
+    assert pd_config.rollout.pd.prefill.awex["meta_server_addr"] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch):
+    """No P token duplication or retokenization; sampling budget stays on D."""
+    transport = PDTransport([PDEndpoint("p:1", 2)], PDEndpoint("d:2", 2))
+    transfer = {
+        "do_remote_prefill": True,
+        "remote_request_id": "p-export",
+        "remote_block_ids": [[1]],
+    }
+    decoded = {"choices": [{"token_ids": [31, 32], "finish_reason": "stop"}]}
+    send = AsyncMock(side_effect=[{"kv_transfer_params": transfer}, decoded])
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    payload = {
+        "request_id": "original",
+        "token_ids": [10, 20],
+        "sampling_params": {"max_tokens": 8},
+        "stream": False,
+    }
+    original = copy.deepcopy(payload)
+    result = await transport.generate(
+        session=None, payload=payload, session_id="session", version=3, timeout=10
+    )
+    assert result is decoded
+    p, d = [call.kwargs for call in send.await_args_list]
+    assert p["payload"]["token_ids"] == d["payload"]["token_ids"] == [10, 20]
+    assert p["payload"]["sampling_params"]["max_tokens"] == 1
+    assert d["payload"]["sampling_params"]["max_tokens"] == 8
+    assert (
+        d["payload"]["sampling_params"]["extra_args"]["kv_transfer_params"] == transfer
+    )
+    assert p["payload"]["request_id"] != d["payload"]["request_id"]
+    assert p["headers"][VERSION_HEADER] == d["headers"][VERSION_HEADER] == "3"
+    assert p["max_retries"] == d["max_retries"] == 1
+    assert payload == original
+    assert transport.plan("session") == transport.plan("session")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {
+            "areal_pd_stale": True,
+            "choices": [{"finish_reason": "abort", "token_ids": []}],
+        },
+    ],
+)
+async def test_pd_transport_never_submits_decode_without_current_kv(
+    monkeypatch, response
+):
+    """A stale version retries through the engine; missing KV is an error."""
+    send = AsyncMock(return_value=response)
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], PDEndpoint("d:2", 1))
+    kwargs = dict(
+        session=None,
+        payload={"sampling_params": {}},
+        session_id="session",
+        version=1,
+        timeout=10,
+    )
+    if response:
+        assert await transport.generate(**kwargs) is response
+    else:
+        with pytest.raises(RuntimeError, match="KV transfer metadata"):
+            await transport.generate(**kwargs)
+    assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_pd_transport_cancellation_during_prefill_does_not_submit_decode(
+    monkeypatch,
+):
+    """Cancellation propagates; it must not start an unowned second leg."""
+    entered = asyncio.Event()
+
+    async def prefill(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    send = AsyncMock(side_effect=prefill)
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], PDEndpoint("d:2", 1))
+    task = asyncio.create_task(
+        transport.generate(
+            session=None,
+            payload={"sampling_params": {}},
+            session_id="session",
+            version=0,
+            timeout=10,
+        )
+    )
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pd_enabled", [False, True])
+async def test_proxy_session_routing_metadata_only_applies_to_pd(
+    monkeypatch, pd_enabled
+):
+    """Turns share a PD routing identity without modifying normal metadata."""
+    from areal.experimental.openai.proxy import proxy_rollout_server as server
+    from areal.experimental.openai.proxy.server import SessionData, StartSessionRequest
+    from areal.infra.pd import SESSION_KEY
+
+    session = SessionData(
+        session_id="session",
+        start_request=StartSessionRequest(task_id="session", request_id="creation"),
+        metadata={"generation_args": {"max_completion_tokens": 8}},
+    )
+    monkeypatch.setattr(server, "_engine", SimpleNamespace(pd_enabled=pd_enabled))
+    monkeypatch.setattr(server, "_openai_client", object())
+    monkeypatch.setattr(server, "_session_cache", {"session": session})
+    received = []
+
+    async def create(
+        *,
+        messages,
+        metadata,
+        max_completion_tokens,
+        areal_cache,
+        temperature=None,
+        top_p=None,
+    ):
+        received.append(metadata)
+        return "ok"
+
+    metadata = {"custom": "value"}
+    for _ in range(2):
+        await server._call_client_create(
+            create,
+            {"messages": [{"role": "user", "content": "task"}], "metadata": metadata},
+            session_id="session",
+        )
+    expected = {**metadata, SESSION_KEY: "session/creation"} if pd_enabled else metadata
+    assert received == [expected, expected]
+    assert metadata == {"custom": "value"}
+
+
+@pytest.mark.asyncio
+async def test_pd_prefill_workers_have_no_workflow_executor(pd_config):
+    """P creates inference-only engines with pool-local Awex receiver indices."""
+    workers = [SimpleNamespace(id=f"rollout-prefill/{rank}") for rank in range(2)]
+    scheduler = Mock()
+    scheduler.get_workers.return_value = workers
+    scheduler.create_engine = AsyncMock()
+
+    async def call(worker_id, method, **kwargs):
+        if method == "prepare_pd_server_args":
+            return kwargs["server_args"]
+        if method == "launch_server":
+            return SimpleNamespace(host="p-host", port=10000)
+
+    scheduler.async_call_engine = AsyncMock(side_effect=call)
+    engine_class = SimpleNamespace(__module__="test", __name__="FakeEngine")
+    controller = RolloutController(engine_class, pd_config.rollout, scheduler)
+    controller._worker_role = "rollout"
+    await controller._async_initialize_prefill(
+        build_pd_server_args(pd_config)["prefill"]
+    )
+    assert len(controller.prefill_server_infos) == 2
+    assert controller.workers == []
+    initializations = [
+        call.kwargs
+        for call in scheduler.async_call_engine.await_args_list
+        if call.kwargs.get("method") == "initialize"
+    ]
+    assert [call["engine_rank"] for call in initializations] == [0, 1]
+    assert all(
+        call["inference_only"] and call["num_engines"] == 2 for call in initializations
+    )
+    assert all(
+        call.kwargs["config"].pd is None
+        for call in scheduler.create_engine.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_pd_pool_initialization_overlaps_warmup(pd_config):
+    """Neither pool must wait for the other pool's server warmup to finish."""
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    controller._pd_server_args = {"prefill": {"pool": "p"}, "decode": {"pool": "d"}}
+    p_started, d_started = asyncio.Event(), asyncio.Event()
+    job = object()
+
+    async def prefill(server_args):
+        assert server_args == {"pool": "p"}
+        p_started.set()
+        await d_started.wait()
+
+    async def decode(actual_job, server_args, server_infos, **kwargs):
+        assert actual_job is job
+        assert server_args == {"pool": "d"}
+        assert server_infos is None
+        assert kwargs == {"train_data_parallel_size": 1}
+        d_started.set()
+        await p_started.wait()
+
+    controller._async_initialize_prefill = prefill
+    controller._async_initialize = decode
+    async with asyncio.timeout(2):
+        await controller._async_initialize_pd(job, train_data_parallel_size=1)
+    assert p_started.is_set() and d_started.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_pool", ["prefill", "decode"])
+async def test_pd_initialization_joins_sibling_cancellation_before_rollback(
+    pd_config, failing_pool
+):
+    """A failed pool cannot keep launching servers after rollback starts."""
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    controller._pd_server_args = {"prefill": {}, "decode": {}}
+    started = {pool: asyncio.Event() for pool in ("prefill", "decode")}
+    sibling_stopped = asyncio.Event()
+
+    async def initialize(pool):
+        started[pool].set()
+        try:
+            await started["decode" if pool == "prefill" else "prefill"].wait()
+            if pool == failing_pool:
+                raise RuntimeError("pool startup failed")
+            await asyncio.Future()
+        finally:
+            if pool != failing_pool:
+                sibling_stopped.set()
+
+    async def prefill(*args, **kwargs):
+        await initialize("prefill")
+
+    async def decode(*args, **kwargs):
+        await initialize("decode")
+
+    controller._async_initialize_prefill = prefill
+    controller._async_initialize = decode
+    async with asyncio.timeout(2):
+        with pytest.raises(ExceptionGroup) as exc:
+            await controller._async_initialize_pd(object())
+    assert isinstance(exc.value.exceptions[0], RuntimeError)
+    assert sibling_stopped.is_set()
