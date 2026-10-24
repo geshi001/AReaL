@@ -26,6 +26,7 @@ from areal.utils.network import find_free_ports
 PoolRole = Literal["prefill", "decode"]
 SESSION_KEY = "areal_pd_session_id"
 SESSION_INDEX_KEY = "areal_pd_session_index"
+VERSION_HEADER = "X-Areal-Policy-Version"
 
 
 def rollout_backend(config: InferenceEngineConfig) -> str:
@@ -248,6 +249,7 @@ class PDTransport:
         session,
         payload: dict,
         session_index: int,
+        version: int,
         timeout: float,
     ) -> dict:
         plan = self.plan(session_index)
@@ -271,13 +273,19 @@ class PDTransport:
                 addr=endpoint.address,
                 endpoint="/inference/v1/generate",
                 payload=body,
-                headers={"X-data-parallel-rank": str(dp_rank)},
+                headers={
+                    "X-data-parallel-rank": str(dp_rank),
+                    VERSION_HEADER: str(version),
+                },
                 max_retries=1,
                 timeout=timeout,
             )
 
         async with asyncio.timeout(timeout):
             response = await send(plan.prefill, prefill, plan.prefill_dp_rank)
+            # A version fence aborts an old segment without submitting stale KV.
+            if response.get("areal_pd_stale"):
+                return response
             transfer = response.get("kv_transfer_params")
             if not transfer or not transfer["do_remote_prefill"]:
                 raise RuntimeError(
