@@ -455,6 +455,7 @@ class MegatronEngine(TrainEngine):
         self.use_model_packed_seq: bool = False
         self.processor = None
         self.awex_writer: AwexMegatronWriterAdapter | None = None
+        self._awex_writers: dict[str, AwexMegatronWriterAdapter] = {}
         self.lora_mode = self.config.use_lora or self.config.use_merged_lora
         self._r3_enabled: bool = self.mcore_config.enable_router_replay
         self._r3_router_groups: dict[int, list[NativeRouterReplayRef]] = {}
@@ -1335,9 +1336,11 @@ class MegatronEngine(TrainEngine):
         if meta.type == "awex":
             if not meta.meta_server_addr:
                 raise ValueError("meta_server_addr must be set for awex weight update.")
-            if self.awex_writer is None:
-                self.awex_writer = AwexMegatronWriterAdapter(self, meta)
-                self.awex_writer.initialize()
+            if meta.meta_server_addr not in self._awex_writers:
+                writer = AwexMegatronWriterAdapter(self, meta)
+                writer.initialize()
+                self._awex_writers[meta.meta_server_addr] = writer
+            self.awex_writer = self._awex_writers[meta.meta_server_addr]
 
         if meta.type == "xccl" and not self.weight_update_group_initialized:
             self._init_weight_update_from_distributed(meta)
@@ -3817,13 +3820,14 @@ class MegatronEngine(TrainEngine):
 
     @trace_perf("megatron_engine.update_weights_from_awex", category="comm")
     def _update_weights_from_awex(self, meta: WeightUpdateMeta) -> None:
-        if self.awex_writer is None:
+        writer = self._awex_writers.get(meta.meta_server_addr)
+        if writer is None:
             raise RuntimeError("Awex writer is not initialized. Call connect_engine().")
 
-        step_id = self.get_version()
-        self.awex_writer.set_global_step(step_id)
+        step_id = meta.version if meta.version is not None else self.get_version()
+        writer.set_global_step(step_id)
 
-        if not meta.enable_colocate_mode:
+        if not meta.enable_colocate_mode and meta.pd_pool is None:
             if dist.get_rank() == 0:
                 self.rollout_engine.pause_generation()
 
@@ -3834,7 +3838,7 @@ class MegatronEngine(TrainEngine):
         if comm_backend == "file":
             if not meta.path:
                 raise ValueError("meta.path must be set for awex file backend.")
-            self.awex_writer.write_weights(path=meta.path)
+            writer.write_weights(path=meta.path)
             if dist.get_rank() == 0:
                 fut = self.rollout_engine.update_weights_from_awex(
                     meta, step_id=step_id, kwargs={"path": meta.path}
@@ -3846,13 +3850,17 @@ class MegatronEngine(TrainEngine):
                 )
             # Give the reader a head start before writer sends.
             dist.barrier(group=self.cpu_group)
-            self.awex_writer.write_weights()
+            writer.write_weights()
 
         dist.barrier(group=self.cpu_group)
 
         if dist.get_rank() == 0 and fut is not None:
             fut.result()
-        if not meta.enable_colocate_mode and dist.get_rank() == 0:
+        if (
+            not meta.enable_colocate_mode
+            and meta.pd_pool is None
+            and dist.get_rank() == 0
+        ):
             self.rollout_engine.continue_generation()
 
         current_platform.synchronize()

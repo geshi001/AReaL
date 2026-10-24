@@ -142,6 +142,7 @@ async def arequest_with_retry(
     timeout: float | None = None,
     retry_delay: float = 1.0,
     verbose=False,
+    headers: dict[str, str] | None = None,
 ) -> dict | str | bytes:
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT
@@ -173,13 +174,13 @@ async def arequest_with_retry(
             if verbose:
                 logger.info("enter client session, start sending requests")
             if method.upper() == "GET":
-                ctx = _session.get(url, timeout=timeo)
+                ctx = _session.get(url, timeout=timeo, headers=headers)
             elif method.upper() == "POST":
-                ctx = _session.post(url, json=payload, timeout=timeo)
+                ctx = _session.post(url, json=payload, timeout=timeo, headers=headers)
             elif method.upper() == "PUT":
-                ctx = _session.put(url, json=payload, timeout=timeo)
+                ctx = _session.put(url, json=payload, timeout=timeo, headers=headers)
             elif method.upper() == "DELETE":
-                ctx = _session.delete(url, json=payload, timeout=timeo)
+                ctx = _session.delete(url, json=payload, timeout=timeo, headers=headers)
             else:
                 raise ValueError(f"Unsupported HTTP method: {method}")
             async with ctx as response:

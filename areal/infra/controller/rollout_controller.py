@@ -37,6 +37,7 @@ from areal.api.cli_args import (
     SchedulingSpec,
     SchedulingStrategy,
 )
+from areal.infra.pd import PDEndpoint, pool_engine_config, rollout_backend
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.scheduler.exceptions import (
     LauncherFailedError,
@@ -87,11 +88,15 @@ class RolloutController:
         self.scheduler = scheduler
 
         # Parse allocation from config.backend
-        self.rollout_alloc = ModelAllocation.from_str(config.backend)
+        self.rollout_alloc = ModelAllocation.from_str(rollout_backend(config))
 
         # Worker management
         self.workers: list[Worker] = []  # List of Worker objects from scheduler
         self.server_infos: list[LocalInfServerInfo] = []
+        self.prefill_workers: list[Worker] = []
+        self.prefill_server_infos: list[LocalInfServerInfo] = []
+        self._pd_created_roles: set[str] = set()
+        self._pd_server_args: dict[str, dict[str, Any]] = {}
         self._worker_role: str
 
         # Round-robin scheduling
@@ -166,11 +171,16 @@ class RolloutController:
         """
         return f"{self._worker_role}/{rank}"
 
+    def _prefill_engine_name(self, rank: int) -> str:
+        return f"{self._worker_role}-prefill/{rank}"
+
     def initialize(
         self,
         role: str,
         server_args: dict[str, Any] | None = None,
         server_infos: list[LocalInfServerInfo] | None = None,
+        pd_server_args: dict[str, dict[str, Any]] | None = None,
+        prefill_server_infos: list[LocalInfServerInfo] | None = None,
         *args,
         **kwargs,
     ):
@@ -178,6 +188,19 @@ class RolloutController:
         # Schedule inference engines in the granularity of instance sizes,
         # usually TP x PP.
         self._worker_role = role
+        if self.config.pd is not None:
+            if not pd_server_args:
+                raise ValueError(
+                    "PD initialization requires resolved P/D server arguments"
+                )
+            self._pd_server_args = pd_server_args
+            server_args = pd_server_args["decode"]
+            if server_infos is not None:
+                if not prefill_server_infos:
+                    raise ValueError(
+                        "PD evaluation must reuse both P and D server infos"
+                    )
+                self.prefill_server_infos = prefill_server_infos
 
         instance_size = (
             self.rollout_alloc.parallel.tp_size * self.rollout_alloc.parallel.pp_size
@@ -203,9 +226,26 @@ class RolloutController:
         )
 
         # Call async scheduler methods synchronously
-        run_async_task(
-            self._async_initialize, job, server_args, server_infos, *args, **kwargs
-        )
+        try:
+            if self.config.pd is not None and server_infos is None:
+                run_async_task(self._async_initialize_pd, job, *args, **kwargs)
+            else:
+                run_async_task(
+                    self._async_initialize,
+                    job,
+                    server_args,
+                    server_infos,
+                    *args,
+                    **kwargs,
+                )
+            if self.config.pd is not None:
+                run_async_task(
+                    self._configure_pd_clients, self.workers, self._engine_name
+                )
+        except BaseException:
+            if self.config.pd is not None:
+                run_async_task(self._rollback_pd_initialization)
+            raise
 
         # Initialize staleness manager for global capacity control
         max_concurrent_rollouts = (
@@ -238,7 +278,22 @@ class RolloutController:
         if monitor is not None:
             with self._futures_lock:
                 self._confirmed_worker_failure = None
-            self._stop_worker_monitor = monitor(role, self._on_worker_failure)
+            worker_roles = (
+                (role, f"{role}-prefill")
+                if self.config.pd is not None and server_infos is None
+                else (role,)
+            )
+            stops = []
+            for worker_role in worker_roles:
+                stop = monitor(worker_role, self._on_worker_failure)
+                if stop is not None:
+                    stops.append(stop)
+
+            def stop_monitors():
+                for stop in stops:
+                    stop()
+
+            self._stop_worker_monitor = stop_monitors if stops else None
 
     @staticmethod
     def _notify_worker_failure(
@@ -270,6 +325,8 @@ class RolloutController:
         # Create workers via scheduler
         logger.info("Creating workers via scheduler...")
         worker_ids = self.scheduler.create_workers(job=job)
+        if self.config.pd is not None:
+            self._pd_created_roles.add(job.role)
         logger.info(f"Workers created: {worker_ids}")
 
         # Wait for workers to be ready
@@ -287,7 +344,9 @@ class RolloutController:
                 worker_id=worker.id,
                 engine=f"{engine_class.__module__}.{engine_class.__name__}",
                 engine_name=self._engine_name(rank),
-                config=self.config,
+                config=pool_engine_config(self.config, "decode")
+                if self.config.pd
+                else self.config,
             )
             for rank, worker in enumerate(self.workers)
         ]
@@ -328,9 +387,25 @@ class RolloutController:
             ]
             await asyncio.gather(*tasks)
         else:
-            self.server_infos = await self._collective_rpc_async(
-                "launch_server", server_args=server_args
-            )
+            if self.config.pd is not None:
+                prepared = await self._collective_rpc_async(
+                    "prepare_pd_server_args", server_args=server_args
+                )
+                self.server_infos = await asyncio.gather(
+                    *[
+                        self.scheduler.async_call_engine(
+                            worker_id=worker.id,
+                            engine_name=self._engine_name(rank),
+                            method="launch_server",
+                            server_args=prepared[rank],
+                        )
+                        for rank, worker in enumerate(self.workers)
+                    ]
+                )
+            else:
+                self.server_infos = await self._collective_rpc_async(
+                    "launch_server", server_args=server_args
+                )
             tasks = [
                 self.scheduler.async_call_engine(
                     worker_id=worker.id,
@@ -349,6 +424,132 @@ class RolloutController:
 
         logger.info("All engines are initialized...")
 
+    async def _async_initialize_pd(self, job: Job, *args, **kwargs) -> None:
+        # Scheduler allocations are synchronous, so they stay serialized on this
+        # event loop. Expensive server loading/warmup can overlap across pools.
+        # Join cancellation before rollback so a failed pool cannot leave its
+        # sibling creating workers after cleanup.
+        async with asyncio.TaskGroup() as group:
+            group.create_task(
+                self._async_initialize_prefill(self._pd_server_args["prefill"])
+            )
+            group.create_task(
+                self._async_initialize(
+                    job, self._pd_server_args["decode"], None, *args, **kwargs
+                )
+            )
+
+    async def _async_initialize_prefill(self, server_args: dict[str, Any]) -> None:
+        config = pool_engine_config(self.config, "prefill")
+        alloc = ModelAllocation.from_str(config.backend)
+        size = alloc.parallel.tp_size * alloc.parallel.pp_size
+        spec = SchedulingSpec(**asdict(config.scheduling_spec[0]))
+        spec.cpu *= size
+        spec.mem *= size
+        spec.gpu = size
+        role = f"{self._worker_role}-prefill"
+        job = Job(
+            replicas=alloc.parallel.dp_size,
+            tasks=[spec] * alloc.parallel.dp_size,
+            scheduling_strategy=config.scheduling_strategy,
+            role=role,
+        )
+        self.scheduler.create_workers(job=job)
+        self._pd_created_roles.add(role)
+        self.prefill_workers = self.scheduler.get_workers(role=role)
+        await asyncio.gather(
+            *[
+                self.scheduler.create_engine(
+                    worker_id=worker.id,
+                    engine=f"{self.inf_engine.__module__}.{self.inf_engine.__name__}",
+                    engine_name=self._prefill_engine_name(rank),
+                    config=config,
+                )
+                for rank, worker in enumerate(self.prefill_workers)
+            ]
+        )
+        prepared = await self._prefill_rpc(
+            "prepare_pd_server_args", server_args=server_args
+        )
+        self.prefill_server_infos = await asyncio.gather(
+            *[
+                self.scheduler.async_call_engine(
+                    worker_id=worker.id,
+                    engine_name=self._prefill_engine_name(rank),
+                    method="launch_server",
+                    server_args=prepared[rank],
+                )
+                for rank, worker in enumerate(self.prefill_workers)
+            ]
+        )
+        await asyncio.gather(
+            *[
+                self.scheduler.async_call_engine(
+                    worker_id=worker.id,
+                    engine_name=self._prefill_engine_name(rank),
+                    method="initialize",
+                    engine_id=f"prefill-{rank}",
+                    engine_rank=rank,
+                    num_engines=len(self.prefill_workers),
+                    train_data_parallel_size=1,
+                    inference_only=True,
+                )
+                for rank, worker in enumerate(self.prefill_workers)
+            ]
+        )
+
+    async def _prefill_rpc(self, method: str, *args, **kwargs) -> list[Any]:
+        return await self._generic_collective_rpc_async(
+            method, self.prefill_workers, self._prefill_engine_name, *args, **kwargs
+        )
+
+    async def _rollback_pd_initialization(self) -> None:
+        await asyncio.gather(
+            self._prefill_rpc("destroy", http_timeout=10.0, max_retries=1),
+            self._collective_rpc_async("destroy", http_timeout=10.0, max_retries=1),
+            return_exceptions=True,
+        )
+        for role in self._pd_created_roles:
+            try:
+                self.scheduler.delete_workers(role=role)
+            except Exception:
+                logger.exception("Failed to remove PD startup workers for %s", role)
+        self._pd_created_roles.clear()
+        self.prefill_workers.clear()
+        self.workers.clear()
+
+    async def _configure_pd_clients(
+        self, workers, engine_name_fn, server_infos=None
+    ) -> None:
+        prefill = [
+            PDEndpoint(
+                format_hostport(info.host, info.port),
+                self._pd_server_args["prefill"]["data_parallel_size"],
+            )
+            for info in self.prefill_server_infos
+        ]
+        await asyncio.gather(
+            *[
+                self.scheduler.async_call_engine(
+                    worker_id=worker.id,
+                    engine_name=engine_name_fn(rank),
+                    method="configure_pd",
+                    prefill=prefill,
+                    decode=PDEndpoint(
+                        format_hostport(info.host, info.port),
+                        self._pd_server_args["decode"]["data_parallel_size"],
+                    ),
+                )
+                for rank, (worker, info) in enumerate(
+                    zip(
+                        workers,
+                        self.server_infos if server_infos is None else server_infos,
+                        strict=True,
+                    )
+                )
+            ]
+        )
+
     def destroy(self):
         if self._stop_worker_monitor is not None:
             self._stop_worker_monitor()
@@ -359,10 +560,15 @@ class RolloutController:
         self._stop_callback_server()
         self._delete_proxy_workers()
 
-        self._collective_rpc("destroy", http_timeout=60.0)
+        if self.config.pd is not None:
+            # Also remove P when a D RPC is already unreachable. Evaluation's
+            # created-role set contains only its CPU clients, not shared servers.
+            run_async_task(self._rollback_pd_initialization)
+        else:
+            self._collective_rpc("destroy", http_timeout=60.0)
 
         # Delete workers via scheduler
-        if hasattr(self, "_worker_role"):
+        if hasattr(self, "_worker_role") and self.config.pd is None:
             try:
                 self.scheduler.delete_workers(role=self._worker_role)
                 self.workers.clear()
@@ -449,7 +655,9 @@ class RolloutController:
                     worker_id=worker.id,
                     engine=engine_class,
                     engine_name=self._proxy_engine_name(rank),
-                    config=self.config,
+                    config=pool_engine_config(self.config, "decode")
+                    if self.config.pd
+                    else self.config,
                 )
             )
         await asyncio.gather(*create_tasks)
@@ -472,6 +680,10 @@ class RolloutController:
                 f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}"
             )
         await asyncio.gather(*init_tasks)
+        if self.config.pd is not None:
+            await self._configure_pd_clients(
+                self.proxy_workers, self._proxy_engine_name, server_infos
+            )
 
         logger.info(f"Proxy servers initialized. Addresses: {self.proxy_addrs}")
 
@@ -1205,9 +1417,18 @@ class RolloutController:
         step_id: int | None = None,
         kwargs: dict[str, Any] | None = None,
     ):
-        await self._collective_rpc_async(
-            "update_weights_from_awex", meta=meta, step_id=step_id, kwargs=kwargs
-        )
+        if self.config.pd is not None:
+            rpc = {
+                "prefill": self._prefill_rpc,
+                "decode": self._collective_rpc_async,
+            }[meta.pd_pool]
+            await rpc(
+                "update_weights_from_awex", meta=meta, step_id=step_id, kwargs=kwargs
+            )
+        else:
+            await self._collective_rpc_async(
+                "update_weights_from_awex", meta=meta, step_id=step_id, kwargs=kwargs
+            )
 
     async def pause_generation(self):
         await self._collective_rpc_async("pause_generation")
@@ -1217,10 +1438,14 @@ class RolloutController:
 
     def offload(self) -> None:
         """Offload rollout model memory on all inference workers."""
+        if self.prefill_workers:
+            run_async_task(self._prefill_rpc, "offload")
         self._collective_rpc("offload")
 
     def onload(self, tags: list[str] | None = None) -> None:
         """Onload rollout model memory on all inference workers."""
+        if self.prefill_workers:
+            run_async_task(self._prefill_rpc, "onload", tags=tags)
         self._collective_rpc("onload", tags=tags)
 
     def set_version(self, version: int) -> None:
