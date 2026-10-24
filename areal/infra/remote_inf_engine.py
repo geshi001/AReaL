@@ -695,6 +695,12 @@ class RemoteInfEngine(InferenceEngine):
             sock.close()
         self._pd_reserved_ports = []
 
+    def pd_control(self, operation: str, **payload) -> None:
+        self._run_request_on_all_servers(
+            HttpRequest(endpoint=f"/areal_pd/{operation}", payload=payload),
+            max_retries=1,
+        )
+
     def destroy(self):
         """Destroy the engine and clean up resources."""
         self._initialized = False
@@ -1205,6 +1211,7 @@ class RemoteInfEngine(InferenceEngine):
                     session=session,
                     payload=http_req.payload,
                     session_index=session_index,
+                    version=request_version,
                     timeout=self.config.request_timeout,
                 )
             else:
@@ -1752,7 +1759,9 @@ class RemoteInfEngine(InferenceEngine):
         onload_req = self.backend.get_onload_request(tags=tags)
         self._run_request_on_all_servers(onload_req)
 
-    def _run_request_on_all_servers(self, req: HttpRequest):
+    def _run_request_on_all_servers(
+        self, req: HttpRequest, max_retries: int | None = None
+    ):
         async def _fn():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
@@ -1768,7 +1777,9 @@ class RemoteInfEngine(InferenceEngine):
                             endpoint=req.endpoint,
                             payload=req.payload,
                             method=req.method,
-                            max_retries=self.config.request_retries,
+                            max_retries=max_retries
+                            if max_retries is not None
+                            else self.config.request_retries,
                             timeout=self.config.request_timeout,
                         )
                     )
