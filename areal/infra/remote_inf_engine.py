@@ -669,6 +669,12 @@ class RemoteInfEngine(InferenceEngine):
             sock.close()
         self._pd_reserved_ports = []
 
+    def pd_control(self, operation: str, **payload) -> None:
+        self._run_request_on_all_servers(
+            HttpRequest(endpoint=f"/areal_pd/{operation}", payload=payload),
+            max_retries=1,
+        )
+
     def destroy(self):
         """Destroy the engine and clean up resources."""
         self._initialized = False

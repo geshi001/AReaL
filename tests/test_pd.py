@@ -543,6 +543,47 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
 
 
 @pytest.mark.asyncio
+async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
+    pd_config,
+):
+    """D must accept the last P exports before either pool updates weights."""
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    calls = []
+    pending_exports = 1
+    decode_frozen = False
+
+    async def p(method, **kwargs):
+        nonlocal pending_exports
+        calls.append(("p", method, kwargs))
+        if kwargs.get("operation") == "quiesce":
+            assert not decode_frozen
+            pending_exports = 0
+
+    async def d(method, **kwargs):
+        nonlocal decode_frozen
+        calls.append(("d", method, kwargs))
+        if kwargs.get("operation") == "quiesce":
+            assert pending_exports == 0
+            decode_frozen = True
+
+    controller._prefill_rpc = p
+    controller._collective_rpc_async = d
+    await controller.pause_generation()
+    assert [(pool, kwargs["operation"]) for pool, _, kwargs in calls] == [
+        ("p", "freeze"),
+        ("p", "quiesce"),
+        ("d", "quiesce"),
+    ]
+    calls.clear()
+    await controller.update_weights_from_awex(
+        WeightUpdateMeta(type="awex", pd_pool="prefill")
+    )
+    assert [(pool, method) for pool, method, _ in calls] == [
+        ("p", "update_weights_from_awex")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_pd_prefill_workers_have_no_workflow_executor(pd_config):
     """P creates inference-only engines with pool-local Awex receiver indices."""
     workers = [SimpleNamespace(id=f"rollout-prefill/{rank}") for rank in range(2)]
@@ -645,3 +686,51 @@ async def test_pd_initialization_joins_sibling_cancellation_before_rollback(
     assert sibling_stopped.is_set()
 
 
+def test_pd_weight_update_failure_never_publishes_or_resumes():
+    """A failed D leg must leave the entire fleet closed, not half updated."""
+    trainer = object.__new__(PPOTrainer)
+    trainer._pd_weight_update_metas = [
+        WeightUpdateMeta(type="awex", pd_pool="prefill"),
+        WeightUpdateMeta(type="awex", pd_pool="decode"),
+    ]
+    trainer.rollout = Mock()
+    trainer.actor = Mock()
+    trainer.actor.update_weights.side_effect = [None, RuntimeError("D failed")]
+    trainer.eval_rollout = None
+    with pytest.raises(RuntimeError, match="D failed"):
+        trainer._update_rollout_weights(2)
+    trainer.rollout.pause_generation.assert_called_once()
+    trainer.rollout.publish_pd_version.assert_not_called()
+    trainer.rollout.continue_generation.assert_not_called()
+
+
+def test_pd_weight_update_publishes_after_both_pools_before_resume():
+    """Both workflow clients and the physical servers see the committed version."""
+    events = []
+    trainer = object.__new__(PPOTrainer)
+    trainer._pd_weight_update_metas = [
+        WeightUpdateMeta(type="awex", pd_pool="prefill"),
+        WeightUpdateMeta(type="awex", pd_pool="decode"),
+    ]
+    trainer.actor = SimpleNamespace(
+        update_weights=lambda meta: events.append((meta.pd_pool, meta.version))
+    )
+    trainer.rollout = SimpleNamespace(
+        pause_generation=lambda: events.append("pause"),
+        publish_pd_version=lambda version: events.append(("publish", version)),
+        set_version=lambda version: events.append(("clients", version)),
+        continue_generation=lambda: events.append("resume"),
+    )
+    trainer.eval_rollout = SimpleNamespace(
+        set_version=lambda version: events.append(("eval", version))
+    )
+    trainer._update_rollout_weights(2)
+    assert events == [
+        "pause",
+        ("prefill", 2),
+        ("decode", 2),
+        ("publish", 2),
+        ("clients", 2),
+        ("eval", 2),
+        "resume",
+    ]

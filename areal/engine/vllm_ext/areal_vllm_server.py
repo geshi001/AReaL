@@ -52,6 +52,77 @@ logger.setLevel(logging.INFO)
 # Global event to control generation resume/pause
 _generation_run_event = asyncio.Event()
 _generation_run_event.set()  # Initially not paused
+_pd_policy_version = 0
+_pd_active_requests = 0
+
+
+async def _reset_pd_prefix_cache(llm) -> bool:
+    # vLLM's DPLB call_utility_async broadcasts but returns only engine 0's
+    # answer. A safe weight update needs a positive acknowledgement from ALL
+    # internal DP engines, including ones with outstanding producer exports.
+    from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+    core = llm.engine_core
+    if isinstance(core, DPLBAsyncMPClient):
+        results = await asyncio.gather(
+            *[
+                core._call_utility_async(
+                    "reset_prefix_cache", False, False, engine=engine
+                )
+                for engine in core.core_engines
+            ]
+        )
+        return all(result is True for result in results)
+    return await llm.reset_prefix_cache() is True
+
+
+@router.post("/areal_pd/freeze")
+async def areal_pd_freeze():
+    _generation_run_event.clear()
+    return {"admission_frozen": True}
+
+
+@router.post("/areal_pd/version")
+async def areal_pd_version(raw_request: Request):
+    global _pd_policy_version
+    if _generation_run_event.is_set():
+        raise HTTPException(409, "Pause PD generation before changing policy version")
+    payload = await raw_request.json()
+    _pd_policy_version = int(payload["version"])
+    return {"version": _pd_policy_version}
+
+
+@router.post("/areal_pd/quiesce")
+async def areal_pd_quiesce(raw_request: Request):
+    """Freeze admission, then drain producer exports through normal KV cleanup.
+
+    Already exported KV may still be read by a D transfer thread after D aborts.
+    Do not free it ourselves: wait for Mooncake's DONE/timeout and require every
+    engine's prefix-cache reset to succeed before admitting a weight update.
+    """
+    _generation_run_event.clear()
+    payload = await raw_request.json()
+    timeout = float(payload["timeout"])
+    llm = raw_request.app.state.engine_client
+    try:
+        async with asyncio.timeout(timeout):
+            while _pd_active_requests:
+                await asyncio.sleep(0.1)
+            while not await _reset_pd_prefix_cache(llm):
+                await asyncio.sleep(0.5)
+            await llm.pause_generation(
+                wait_for_inflight_requests=False, clear_cache=True
+            )
+            await llm.reset_mm_cache()
+    except TimeoutError as exc:
+        # Remain closed; caller must not update or resume a mixed-version fleet.
+        raise HTTPException(
+            503, "PD producer KV did not drain; weight update refused"
+        ) from exc
+    return {"quiescent": True}
+
+
+
 class UpdateWeightsRequest(OpenAIBaseModel):
     # The model path with the new weights
     model_path: str
@@ -399,21 +470,45 @@ async def generate(request: GenerateRequest, raw_request: Request):
     schema, same handler underneath, so the patches stay deletable.
     """
 
+    global _pd_active_requests
     await _wait_if_paused()
-
-    if (
-        not request.stream
-        and raw_request.app.state.vllm_config.model_config.enable_return_routed_experts
-    ):
-        response = await raw_request.app.state.serving_tokens.serve_tokens(
-            request, raw_request
-        )
-        if isinstance(response, ErrorResponse):
+    version = raw_request.headers.get("X-Areal-Policy-Version")
+    if version is not None:
+        if int(version) != _pd_policy_version:
             return JSONResponse(
-                content=response.model_dump(), status_code=response.error.code
+                {
+                    "areal_pd_stale": True,
+                    "choices": [
+                        {
+                            "token_ids": [],
+                            "logprobs": {"content": []},
+                            "finish_reason": "abort",
+                        }
+                    ],
+                }
             )
-        return ORJSONResponse(response.model_dump())
-    return await original_generate(request, raw_request)
+        if request.stream:
+            raise HTTPException(
+                400, "PD transport requires non-streaming token generation"
+            )
+        _pd_active_requests += 1
+    try:
+        if (
+            not request.stream
+            and raw_request.app.state.vllm_config.model_config.enable_return_routed_experts
+        ):
+            response = await raw_request.app.state.serving_tokens.serve_tokens(
+                request, raw_request
+            )
+            if isinstance(response, ErrorResponse):
+                return JSONResponse(
+                    content=response.model_dump(), status_code=response.error.code
+                )
+            return ORJSONResponse(response.model_dump())
+        return await original_generate(request, raw_request)
+    finally:
+        if version is not None:
+            _pd_active_requests -= 1
 
 
 if __name__ == "__main__":

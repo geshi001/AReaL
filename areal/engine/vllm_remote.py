@@ -547,6 +547,9 @@ class RemotevLLMEngine(InferenceEngine):
     def pd_enabled(self) -> bool:
         return self._engine._pd_transport is not None
 
+    def pd_control(self, operation: str, **payload) -> None:
+        self._engine.pd_control(operation, **payload)
+
     def prepare_pd_server_args(self, server_args: dict) -> dict:
         return self._engine.prepare_pd_server_args(server_args)
 
