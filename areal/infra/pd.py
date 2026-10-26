@@ -287,6 +287,18 @@ class PDTransport:
             if response.get("areal_pd_stale"):
                 return response
             transfer = response.get("kv_transfer_params")
+            choices = response.get("choices", [])
+            if not transfer and choices and choices[0]["finish_reason"] == "abort":
+                # P's speculative transport token is never a policy sample.
+                return {
+                    "choices": [
+                        {
+                            "token_ids": [],
+                            "logprobs": {"content": []},
+                            "finish_reason": "abort",
+                        }
+                    ],
+                }
             if not transfer or not transfer["do_remote_prefill"]:
                 raise RuntimeError(
                     "PD prefill did not return Mooncake KV transfer metadata"
