@@ -4,6 +4,13 @@
 
 Workflow placement stays in RolloutController. This module maps each session's
 global round-robin index to physical P/D endpoints and executes the two legs.
+
+Each physical segment exports ``pd_prefill_metrics`` and ``pd_prefill_usage``
+as returned by P, separate from D's existing top-level metrics. Submitted P/D
+request IDs and actual response IDs are recorded separately: vLLM may rewrite
+IDs. ``pd_kv_remote_request_id`` is the connector's P-side request identity used
+in KV transfer logs; optional remote-engine/transfer IDs are retained when
+provided. No block lists or transfer durations are inferred from HTTP timings.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ import asyncio
 import copy
 import json
 import socket
+import time
 import uuid
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
@@ -330,9 +338,30 @@ class PDTransport:
             return task.result()
 
         async with asyncio.timeout(timeout):
+            started = time.perf_counter()
             response = await send(plan.prefill, prefill, plan.prefill_dp_rank)
+            prefill_finished = time.perf_counter()
+            pd_metrics = {
+                "pd_session_index": session_index,
+                "pd_segment_id": request_id,
+                "pd_prefill_request_id": prefill["request_id"],
+                "pd_prefill_http_ms": (prefill_finished - started) * 1000,
+                "pd_prefill_addr": plan.prefill.address,
+                "pd_decode_addr": plan.decode.address,
+                "pd_prefill_dp_rank": plan.prefill_dp_rank,
+                "pd_decode_dp_rank": plan.decode_dp_rank,
+            }
+            # Preserve native P timings/cache counts without labeling them as D
+            # metrics or copying P's transport token into the training output.
+            for name in ("metrics", "usage"):
+                if isinstance(response.get(name), dict):
+                    pd_metrics[f"pd_prefill_{name}"] = copy.deepcopy(response[name])
+            prefill_response_id = response.get("id") or response.get("request_id")
+            if isinstance(prefill_response_id, str) and prefill_response_id:
+                pd_metrics["pd_prefill_response_id"] = prefill_response_id
             # A version fence aborts an old segment without submitting stale KV.
             if response.get("areal_pd_stale"):
+                response["metrics"] = pd_metrics
                 return finish(response)
             transfer = response.get("kv_transfer_params")
             choices = response.get("choices", [])
@@ -347,6 +376,7 @@ class PDTransport:
                                 "finish_reason": "abort",
                             }
                         ],
+                        "metrics": pd_metrics,
                     }
                 )
             if not transfer or not transfer["do_remote_prefill"]:
@@ -360,8 +390,14 @@ class PDTransport:
                 decode["sampling_params"]["routed_experts_prompt_start"] = (
                     len(payload["token_ids"]) - 1
                 )
+            pd_metrics["pd_decode_request_id"] = decode["request_id"]
+            for name in ("remote_request_id", "remote_engine_id", "transfer_id"):
+                value = transfer.get(name)
+                if isinstance(value, str) and value:
+                    pd_metrics[f"pd_kv_{name}"] = value
             # P's one generated token is transport metadata, NOT training output.
             result = await send(plan.decode, decode, plan.decode_dp_rank)
+            decode_finished = time.perf_counter()
             if return_routed_experts:
                 choice = result["choices"][0]
                 output_tokens = len(choice.get("token_ids") or [])
@@ -372,4 +408,12 @@ class PDTransport:
                         prompt_tokens=len(payload["token_ids"]),
                         output_tokens=output_tokens,
                     )
+            decode_response_id = result.get("id") or result.get("request_id")
+            if isinstance(decode_response_id, str) and decode_response_id:
+                pd_metrics["pd_decode_response_id"] = decode_response_id
+            result["metrics"] = {
+                **(result.get("metrics") or {}),
+                **pd_metrics,
+                "pd_decode_http_ms": (decode_finished - prefill_finished) * 1000,
+            }
             return finish(result)
