@@ -124,6 +124,8 @@ class RolloutController:
         self.proxy_workers: list[Worker] = []
         self.proxy_addrs: list[str] = []
         self._proxy_started = False
+        self._created_proxy_roles: list[str] = []
+        self._proxy_slots: dict[int, int] = defaultdict(int)
 
         # Proxy gateway server (for online/external access)
         self._proxy_gateway_app = None
@@ -321,6 +323,7 @@ class RolloutController:
             self._dispatcher.destroy()
 
         self._stop_callback_server()
+        self._delete_proxy_workers()
 
         self._collective_rpc("destroy", http_timeout=60.0)
 
@@ -333,21 +336,23 @@ class RolloutController:
             except Exception:
                 logger.error(f"Error deleting workers: {traceback.format_exc()}")
 
-        # Delete proxy workers if initialized
-        if self._proxy_started:
-            try:
-                self.scheduler.delete_workers(role=self._proxy_role)
-                self.proxy_workers.clear()
-                self.proxy_addrs.clear()
-                self._proxy_started = False
-                logger.info("Proxy workers deleted")
-            except Exception:
-                logger.error(f"Error deleting proxy workers: {traceback.format_exc()}")
-
         # Shutdown proxy gateway if initialized
         self._stop_proxy_gateway()
         with self._futures_lock:
             self._pending_futures.clear()
+
+    def _delete_proxy_workers(self) -> None:
+        # Include roles whose startup failed before _proxy_started was set.
+        for role in self._created_proxy_roles[:]:
+            try:
+                self.scheduler.delete_workers(role=role)
+                self._created_proxy_roles.remove(role)
+            except Exception:
+                logger.error(f"Error deleting proxy workers: {traceback.format_exc()}")
+        self.proxy_workers.clear()
+        self.proxy_addrs.clear()
+        self._proxy_slots.clear()
+        self._proxy_started = False
 
     def start_proxy(self) -> None:
         """Initialize proxy workers for AgentWorkflow support.
@@ -366,26 +371,31 @@ class RolloutController:
                 "Call initialize() first."
             )
 
-        run_async_task(self._async_start_proxy)
+        try:
+            run_async_task(self._async_start_proxy)
+        except BaseException:
+            self._delete_proxy_workers()
+            raise
         self._proxy_started = True
 
     async def _async_start_proxy(self) -> None:
         """Async implementation of proxy worker initialization."""
         command = "areal.experimental.openai.proxy.proxy_rollout_server"
-        job = Job(
-            role=self._proxy_role,
-            replicas=len(self.server_infos),
-            tasks=[SchedulingSpec(gpu=0, port_count=2)],
-            scheduling_strategy=SchedulingStrategy(
-                type="colocation",
-                target=self._worker_role,
-                fork=True,
-            ),
-        )
-        worker_ids = self.scheduler.fork_workers(job, command=command)
-        logger.info(f"Proxy workers forked: {worker_ids}")
-
-        self.proxy_workers = self.scheduler.get_workers(role=self._proxy_role)
+        replicas = self.config.agent.proxy_replicas_per_worker
+        for slot in range(replicas):
+            role = self._proxy_role if slot == 0 else f"{self._proxy_role}-{slot}"
+            self._created_proxy_roles.append(role)
+            job = Job(
+                role=role,
+                replicas=len(self.server_infos),
+                tasks=[SchedulingSpec(gpu=0, port_count=2)],
+                scheduling_strategy=SchedulingStrategy(
+                    type="colocation", target=self._worker_role, fork=True
+                ),
+            )
+            worker_ids = self.scheduler.fork_workers(job, command=command)
+            logger.info(f"Proxy workers forked: {worker_ids}")
+            self.proxy_workers.extend(self.scheduler.get_workers(role=role))
         logger.info(f"Proxy workers: {[w.id for w in self.proxy_workers]}")
 
         engine_class = f"{self.inf_engine.__module__}.{self.inf_engine.__name__}"
@@ -404,8 +414,9 @@ class RolloutController:
         logger.info("Proxy engines created")
 
         init_tasks = []
+        server_infos = self.server_infos * replicas
         for rank, (worker, server_info) in enumerate(
-            zip(self.proxy_workers, self.server_infos, strict=True)
+            zip(self.proxy_workers, server_infos, strict=True)
         ):
             init_tasks.append(
                 self.scheduler.async_call_engine(
@@ -444,6 +455,13 @@ class RolloutController:
                 f"Invalid rank {rank}, only {len(self.proxy_addrs)} proxy workers"
             )
         return self.proxy_addrs[rank]
+
+    def _choose_proxy_addr(self, rank: int) -> str:
+        slot = self._proxy_slots[rank]
+        self._proxy_slots[rank] = (
+            slot + 1
+        ) % self.config.agent.proxy_replicas_per_worker
+        return self.get_proxy_addr(slot * len(self.server_infos) + rank)
 
     def start_proxy_gateway(self) -> None:
         """Start the proxy gateway for external access.
@@ -818,7 +836,7 @@ class RolloutController:
 
                 proxy_addr = pending_task.proxy_addr
                 if self._proxy_started and proxy_addr is None:
-                    proxy_addr = self.get_proxy_addr(rank)
+                    proxy_addr = self._choose_proxy_addr(rank)
                 engine_task_id = await self.scheduler.async_call_engine(
                     worker.id,
                     "submit",

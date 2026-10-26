@@ -1090,7 +1090,8 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                 )
                 prompt_token_ids = vision_prompt.input_ids
             else:
-                prompt_token_ids = apply_chat_template(
+                prompt_token_ids = await asyncio.to_thread(
+                    apply_chat_template,
                     self.tokenizer,
                     tokenizer_messages,
                     tools=tools_list,
@@ -1121,7 +1122,8 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                 concat_tok_messages = _postprocess_tool_call_arguments_for_template(
                     concat_messages
                 )
-                prompt_token_ids = concat_prompt_token_ids_with_parent(
+                prompt_token_ids = await asyncio.to_thread(
+                    concat_prompt_token_ids_with_parent,
                     concat_tok_messages,
                     interaction.parent if interaction is not None else None,
                     self.tokenizer,
@@ -1274,7 +1276,8 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         tool_calls = None
         try:
             if (is_omitted(tool_choice) or tool_choice != "none") and tools_list:
-                tool_calls, output_text, response.stop_reason = process_tool_calls(
+                tool_calls, output_text, response.stop_reason = await asyncio.to_thread(
+                    process_tool_calls,
                     output_text,
                     tools_list,
                     self.tool_call_parser,
