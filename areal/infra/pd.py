@@ -136,9 +136,34 @@ def validate_pd(config, *, training: bool) -> None:
             or actor.use_lora
         ):
             raise ValueError("PD training currently requires v1 Megatron + Awex")
+        if actor.scheduling_strategy.type == "colocation":
+            raise ValueError(
+                "PD colocation must place rollout on actor, not actor on rollout"
+            )
+        if rollout.scheduling_strategy.type == "colocation":
+            strategy = rollout.scheduling_strategy
+            if (
+                config.scheduler.type != "ray"
+                or strategy.target != "actor"
+                or not strategy.fork
+            ):
+                raise ValueError("PD colocation requires Ray grouped forks on actor")
+            if not config.enable_offload or not all(
+                pool_vllm_config(config, role).enable_sleep_mode
+                for role in ("prefill", "decode")
+            ):
+                raise ValueError(
+                    "PD colocation requires actor offload and vLLM sleep mode"
+                )
+            inference_size = sum(
+                ModelAllocation.from_str(getattr(rollout.pd, role).backend).world_size
+                for role in ("prefill", "decode")
+            )
+            if inference_size != ModelAllocation.from_str(actor.backend).world_size:
+                raise ValueError(
+                    "PD colocated P/D pools must cover the actor devices exactly"
+                )
         for engine in (actor, rollout):
-            if engine.scheduling_strategy.type == "colocation":
-                raise ValueError("PD training currently requires separation")
             for spec in engine.scheduling_spec:
                 if spec.env_vars.get("AWEX_DESTROY_PG_AFTER_UPDATE") != "1":
                     raise ValueError(
@@ -147,8 +172,13 @@ def validate_pd(config, *, training: bool) -> None:
                     )
         for role in ("prefill", "decode"):
             awex = pool_awex_config(config, role)
-            if awex.comm_backend != "hccl" or awex.enable_colocate_mode:
-                raise ValueError("PD Awex requires non-colocated HCCL sessions")
+            transport = (
+                "gloo" if rollout.scheduling_strategy.type == "colocation" else "hccl"
+            )
+            if awex.comm_backend != transport or awex.enable_colocate_mode:
+                raise ValueError(
+                    f"PD Awex requires {transport} transport without per-pool IPC colocation"
+                )
         if config.recover.mode != "disabled":
             raise ValueError(
                 "PD checkpoint recovery is not yet supported; use recover.mode=disabled"
@@ -255,7 +285,8 @@ class PDTransport:
         plan = self.plan(session_index)
         # Each partial segment is a fresh KV transfer, never reuse stale metadata.
         request_id = uuid.uuid4().hex
-        prefill = copy.deepcopy(payload)
+        # Token arrays are read-only; isolate only the parameters changed per leg.
+        prefill = {**payload, "sampling_params": dict(payload["sampling_params"])}
         prefill["request_id"] = f"pd-p-{request_id}"
         params = prefill["sampling_params"]
         params.update(max_tokens=1, min_tokens=1)
@@ -331,7 +362,7 @@ class PDTransport:
                 raise RuntimeError(
                     "PD prefill did not return Mooncake KV transfer metadata"
                 )
-            decode = copy.deepcopy(payload)
+            decode = {**payload, "sampling_params": dict(payload["sampling_params"])}
             decode["request_id"] = f"pd-d-{request_id}"
             decode["sampling_params"]["extra_args"] = {"kv_transfer_params": transfer}
             # P's one generated token is transport metadata, NOT training output.

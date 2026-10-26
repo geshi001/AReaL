@@ -39,6 +39,8 @@ class Job:
     replicas: int = 0
     tasks: list[SchedulingSpec] = field(default_factory=list)
     scheduling_strategy: SchedulingStrategy = field(default_factory=SchedulingStrategy)
+    # Ordered parent-worker subset for Ray grouped, disjoint colocated pools.
+    target_worker_indices: list[int] | None = None
 
 
 class Scheduler(abc.ABC):

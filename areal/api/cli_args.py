@@ -2700,10 +2700,11 @@ class PDPipelinePoolConfig:
 
 @dataclass
 class PDConfig:
-    """Ascend Mooncake P/D pools for v1 single-controller separation (PP1).
+    """Ascend Mooncake P/D pools for v1 single-controller execution (PP1).
 
     Prefill TP must be a multiple of decode TP. Training currently requires
-    Megatron/Awex HCCL with one independent meta server per pool.
+    Megatron/Awex with one independent meta server per pool. Separation uses
+    HCCL; physical actor colocation uses CPU-staged Gloo and vLLM sleep mode.
     """
 
     prefill: PDPipelinePoolConfig = field(default_factory=PDPipelinePoolConfig)

@@ -371,6 +371,41 @@ def test_pd_awex_metadata_isolates_pool_sessions_and_receiver_namespaces(pd_conf
     assert prefill.with_version(7).pd_pool == "prefill"
 
 
+def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
+    """Physical colocation does not imply per-pool Awex IPC colocation."""
+    pd_config.scheduler = SimpleNamespace(type="ray")
+    pd_config.enable_offload = True
+    pd_config.vllm.enable_sleep_mode = True
+    pd_config.actor.backend = "megatron:d1p1t128"
+    pd_config.rollout.scheduling_strategy = SchedulingStrategy(
+        type="colocation", target="actor"
+    )
+    pd_config.awex.comm_backend = "gloo"
+    validate_pd(pd_config, training=True)
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    assert controller._pd_target_worker_indices(prefill=True) == list(range(16))
+    assert controller._pd_target_worker_indices(prefill=False) == list(range(16, 128))
+    pd_config.awex.enable_colocate_mode = True
+    with pytest.raises(ValueError, match="per-pool IPC"):
+        validate_pd(pd_config, training=True)
+
+
+@pytest.mark.parametrize("fault", ["coverage", "sleep", "offload"])
+def test_pd_colocation_rejects_unsafe_memory_layout(pd_config, fault):
+    """Reject missing shared devices and missing offload capabilities early."""
+    pd_config.scheduler = SimpleNamespace(type="ray")
+    pd_config.enable_offload = fault != "offload"
+    pd_config.vllm.enable_sleep_mode = fault != "sleep"
+    pd_config.actor.backend = (
+        "megatron:d1p1t64" if fault == "coverage" else "megatron:d1p1t128"
+    )
+    pd_config.rollout.scheduling_strategy = SchedulingStrategy(
+        type="colocation", target="actor"
+    )
+    with pytest.raises(ValueError, match="cover the actor|offload and vLLM sleep"):
+        validate_pd(pd_config, training=True)
+
+
 def test_pd_pool_limits_do_not_override_connector_block_size_support(pd_config):
     """Engine capacity and connector-supported block ratios need not be equal."""
     pd_config.rollout.pd.prefill.vllm["max_model_len"] = 131072
@@ -471,6 +506,12 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
     assert result is decoded
     p, d = [call.kwargs for call in send.await_args_list]
     assert p["payload"]["token_ids"] == d["payload"]["token_ids"] == [10, 20]
+    assert (
+        p["payload"]["token_ids"] is d["payload"]["token_ids"] is payload["token_ids"]
+    )
+    assert p["payload"]["sampling_params"] is not payload["sampling_params"]
+    assert d["payload"]["sampling_params"] is not payload["sampling_params"]
+    assert p["payload"]["sampling_params"] is not d["payload"]["sampling_params"]
     assert p["payload"]["sampling_params"]["max_tokens"] == 1
     assert d["payload"]["sampling_params"]["max_tokens"] == 8
     assert (
@@ -885,6 +926,8 @@ async def test_pd_initialization_joins_sibling_cancellation_before_rollback(
 def test_pd_weight_update_failure_never_publishes_or_resumes():
     """A failed D leg must leave the entire fleet closed, not half updated."""
     trainer = object.__new__(PPOTrainer)
+    trainer._pd_colocated_asleep = False
+    trainer._should_offload_rollout = False
     trainer._pd_weight_update_metas = [
         WeightUpdateMeta(type="awex", pd_pool="prefill"),
         WeightUpdateMeta(type="awex", pd_pool="decode"),
@@ -904,6 +947,8 @@ def test_pd_weight_update_publishes_after_both_pools_before_resume():
     """Both workflow clients and the physical servers see the committed version."""
     events = []
     trainer = object.__new__(PPOTrainer)
+    trainer._pd_colocated_asleep = False
+    trainer._should_offload_rollout = False
     trainer._pd_weight_update_metas = [
         WeightUpdateMeta(type="awex", pd_pool="prefill"),
         WeightUpdateMeta(type="awex", pd_pool="decode"),
@@ -930,3 +975,57 @@ def test_pd_weight_update_publishes_after_both_pools_before_resume():
         ("eval", 2),
         "resume",
     ]
+
+
+@pytest.mark.parametrize("already_asleep", [False, True])
+def test_pd_colocated_update_releases_actor_before_waking_kv(already_asleep):
+    """Keep KV released across both writers; never sleep the same pages twice."""
+    events = []
+    trainer = object.__new__(PPOTrainer)
+    trainer._should_offload_rollout = True
+    trainer._pd_colocated_asleep = already_asleep
+    trainer._pd_weight_update_metas = [
+        WeightUpdateMeta(type="awex", pd_pool=pool) for pool in ("prefill", "decode")
+    ]
+    trainer.actor = SimpleNamespace(
+        update_weights=lambda meta: events.append(meta.pd_pool)
+    )
+    trainer.rollout = SimpleNamespace(
+        pause_generation=lambda: events.append("quiesce"),
+        offload=lambda: events.append("sleep"),
+        onload=lambda tags: events.append(("wake", tags)),
+        publish_pd_version=lambda version: events.append("publish"),
+        set_version=lambda version: events.append("clients"),
+        continue_generation=lambda: events.append("resume"),
+    )
+    trainer._onload_model = lambda engine, role: events.append("actor-onload")
+    trainer._offload_model = lambda engine, role: events.append("actor-offload")
+    trainer.eval_rollout = None
+    trainer._update_rollout_weights(2)
+    assert events == ([] if already_asleep else ["quiesce", "sleep"]) + [
+        ("wake", ["weights"]),
+        "actor-onload",
+        "prefill",
+        "decode",
+        "actor-offload",
+        ("wake", ["kv_cache"]),
+        "publish",
+        "clients",
+        "resume",
+    ]
+    assert not trainer._pd_colocated_asleep
+
+
+def test_pd_offload_consumers_before_producers(pd_config):
+    """D must disconnect remote memory before P unmaps its registered KV."""
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    controller.prefill_workers = [Mock()]
+    events = []
+    controller._collective_rpc = lambda method: events.append(("decode", method))
+
+    async def prefill_rpc(method):
+        events.append(("prefill", method))
+
+    controller._prefill_rpc = prefill_rpc
+    controller.offload()
+    assert events == [("decode", "offload"), ("prefill", "offload")]
