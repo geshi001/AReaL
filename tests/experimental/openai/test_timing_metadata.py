@@ -98,6 +98,25 @@ def test_request_metrics_survive_trajectory_diagnostic_export():
         "scheduled_to_first_token_ms": 20.0,
         "engine_first_token_ts_monotonic_s": 10.0,
         "engine_last_token_ts_monotonic_s": 10.0125,
+        "pd_segment_id": "segment-1",
+        "pd_prefill_request_id": "pd-p-segment-1",
+        "pd_decode_request_id": "pd-d-segment-1",
+        "pd_prefill_response_id": "generate-tokens-pd-p-segment-1",
+        "pd_decode_response_id": "generate-tokens-pd-d-segment-1",
+        "pd_kv_remote_request_id": "generate-tokens-pd-p-segment-1-engine-0",
+        "pd_kv_remote_engine_id": "prefill-engine-0",
+        "pd_kv_transfer_id": "transfer-1",
+        "pd_prefill_metrics": {
+            "queue_time_ms": 10,
+            "prefill_time_ms": 20,
+            "cached_prompt_tokens": 0,
+            "engine_scheduled_ts_monotonic_s": 9.0,
+        },
+        "pd_prefill_usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        },
     }
     interaction.model_response.timing["vllm_requests"] = [request_metrics]
 

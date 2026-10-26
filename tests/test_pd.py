@@ -606,6 +606,101 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
     assert p["max_retries"] == d["max_retries"] == 1
     assert payload == original
     assert transport.plan(0) == transport.plan(0)
+    metrics = result["metrics"]
+    assert metrics["pd_session_index"] == 3
+    assert metrics["pd_prefill_request_id"] == p["payload"]["request_id"]
+    assert metrics["pd_decode_request_id"] == d["payload"]["request_id"]
+    assert metrics["pd_kv_remote_request_id"] == "p-export"
+    assert "pd_prefill_metrics" not in metrics
+    assert "pd_prefill_usage" not in metrics
+    assert "pd_prefill_response_id" not in metrics
+    assert "pd_decode_response_id" not in metrics
+    assert "pd_kv_transfer_id" not in metrics
+    assert "pd_kv_remote_block_ids" not in metrics
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("id_key", ["id", "request_id"])
+async def test_pd_transport_preserves_prefill_metrics_and_native_ids(
+    monkeypatch, id_key
+):
+    """Native P metrics and connector IDs survive without altering D semantics."""
+    from areal.engine.vllm_remote import VLLMBackend
+
+    p_metrics = {
+        "queue_time_ms": 120,
+        "prefill_time_ms": 350,
+        "cached_prompt_tokens": 0,
+        "engine_scheduled_ts_monotonic_s": 20.0,
+        "engine_first_token_ts_monotonic_s": 20.35,
+    }
+    p_usage = {
+        "prompt_tokens": 100,
+        "completion_tokens": 1,
+        "prompt_tokens_details": {"cached_tokens": 0},
+    }
+    transfer = {
+        "do_remote_prefill": True,
+        "remote_request_id": "generate-tokens-pd-p-native-engine-0",
+        "remote_engine_id": "p-engine-dp0",
+        "transfer_id": "connector-transfer-1",
+        "remote_block_ids": [[1, 2, 3]],
+    }
+    prefilled = {
+        id_key: "generate-tokens-pd-p-native",
+        "metrics": p_metrics,
+        "usage": p_usage,
+        "kv_transfer_params": transfer,
+    }
+    original_prefilled = copy.deepcopy(prefilled)
+    decoded = {
+        id_key: "generate-tokens-pd-d-native",
+        "choices": [
+            {
+                "token_ids": [31, 32],
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"logprob": -0.1}, {"logprob": -0.2}]},
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 2},
+        "metrics": {"queue_time_ms": 2, "prefill_time_ms": 3},
+    }
+    send = AsyncMock(side_effect=[prefilled, decoded])
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+
+    result = await transport.generate(
+        session=None,
+        payload={"token_ids": [10], "sampling_params": {"max_tokens": 8}},
+        session_index=0,
+        version=3,
+        timeout=10,
+    )
+    metrics = result["metrics"]
+    parsed = VLLMBackend().parse_generation_response(result)
+
+    assert metrics["queue_time_ms"] == 2
+    assert metrics["prefill_time_ms"] == 3
+    assert metrics["pd_prefill_metrics"] == p_metrics
+    assert metrics["pd_prefill_usage"] == p_usage
+    assert metrics["pd_prefill_response_id"] == prefilled[id_key]
+    assert metrics["pd_decode_response_id"] == decoded[id_key]
+    assert metrics["pd_kv_remote_request_id"] == transfer["remote_request_id"]
+    assert metrics["pd_kv_remote_engine_id"] == transfer["remote_engine_id"]
+    assert metrics["pd_kv_transfer_id"] == transfer["transfer_id"]
+    assert metrics["pd_prefill_request_id"] == f"pd-p-{metrics['pd_segment_id']}"
+    assert metrics["pd_decode_request_id"] == f"pd-d-{metrics['pd_segment_id']}"
+    assert metrics["pd_prefill_http_ms"] >= 0
+    assert metrics["pd_decode_http_ms"] >= 0
+    assert parsed.timing["pd_prefill_metrics"] == p_metrics
+    assert parsed.timing["pd_prefill_usage"] == p_usage
+    assert parsed.output_tokens == [31, 32]
+    assert parsed.timing["completion_tokens"] == 2
+    assert prefilled == original_prefilled
+    assert metrics["pd_prefill_metrics"] is not p_metrics
+    assert metrics["pd_prefill_usage"] is not p_usage
+    assert "remote_block_ids" not in json.dumps(metrics)
+    assert "pd_kv_transfer_ms" not in metrics
 
 
 @pytest.mark.asyncio
@@ -615,6 +710,12 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
         {},
         {
             "areal_pd_stale": True,
+            "choices": [{"finish_reason": "abort", "token_ids": []}],
+        },
+        {
+            "areal_pd_stale": True,
+            "request_id": "stale-p-response",
+            "metrics": {"queue_time_ms": 0},
             "choices": [{"finish_reason": "abort", "token_ids": []}],
         },
     ],
@@ -635,6 +736,14 @@ async def test_pd_transport_never_submits_decode_without_current_kv(
     )
     if response:
         assert await transport.generate(**kwargs) is response
+        metrics = response["metrics"]
+        assert metrics["pd_prefill_request_id"].startswith("pd-p-")
+        assert "pd_decode_request_id" not in metrics
+        assert "pd_decode_response_id" not in metrics
+        assert "pd_decode_http_ms" not in metrics
+        if response.get("request_id"):
+            assert metrics["pd_prefill_response_id"] == "stale-p-response"
+            assert metrics["pd_prefill_metrics"] == {"queue_time_ms": 0}
     else:
         with pytest.raises(RuntimeError, match="KV transfer metadata"):
             await transport.generate(**kwargs)
@@ -745,6 +854,81 @@ async def test_pd_prefill_abort_drops_transport_token_without_submitting_decode(
         {"finish_reason": "abort", "token_ids": [], "logprobs": {"content": []}}
     ]
     assert send.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_pd_transport_decode_stale_retains_prefill_observations(monkeypatch):
+    """A D version fence must not discard P work or invent a native D ID."""
+    send = AsyncMock(
+        side_effect=[
+            {
+                "metrics": {"prefill_time_ms": 20},
+                "kv_transfer_params": {
+                    "do_remote_prefill": True,
+                    "remote_request_id": "p-export",
+                },
+            },
+            {"areal_pd_stale": True, "choices": [{"finish_reason": "abort"}]},
+        ]
+    )
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+    result = await transport.generate(
+        session=None,
+        payload={"sampling_params": {}},
+        session_index=0,
+        version=0,
+        timeout=10,
+    )
+    metrics = result["metrics"]
+    assert result["areal_pd_stale"]
+    assert metrics["pd_prefill_metrics"] == {"prefill_time_ms": 20}
+    assert metrics["pd_decode_request_id"].startswith("pd-d-")
+    assert "pd_decode_response_id" not in metrics
+    assert "prefill_time_ms" not in metrics
+
+
+@pytest.mark.asyncio
+async def test_pd_transport_resubmitted_segments_keep_distinct_correlation_ids(
+    monkeypatch,
+):
+    """Repeated logical requests have fresh P/D and connector identities."""
+    responses = []
+    for index in range(2):
+        responses.extend(
+            [
+                {
+                    "metrics": {"cached_prompt_tokens": index * 10},
+                    "kv_transfer_params": {
+                        "do_remote_prefill": True,
+                        "remote_request_id": f"p-export-{index}",
+                    },
+                },
+                {"choices": [{"finish_reason": "abort" if index == 0 else "stop"}]},
+            ]
+        )
+    send = AsyncMock(side_effect=responses)
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+    results = []
+    for _ in range(2):
+        results.append(
+            await transport.generate(
+                session=None,
+                payload={"sampling_params": {}},
+                session_index=0,
+                version=0,
+                timeout=10,
+            )
+        )
+    for key in ("pd_segment_id", "pd_prefill_request_id", "pd_decode_request_id"):
+        assert results[0]["metrics"][key] != results[1]["metrics"][key]
+    for index, result in enumerate(results):
+        assert result["metrics"]["pd_kv_remote_request_id"] == f"p-export-{index}"
+        assert result["metrics"]["pd_prefill_metrics"] == {
+            "cached_prompt_tokens": index * 10
+        }
+    assert send.await_count == 4
 
 
 @pytest.mark.asyncio
