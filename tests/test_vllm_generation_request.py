@@ -22,6 +22,71 @@ from areal.api.io_struct import ModelRequest
 from areal.engine.vllm_remote import VLLMBackend
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch, fails):
+    """Abort uses native external IDs and retains the normal response path."""
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    ids = set()
+    monkeypatch.setattr(server, "_pd_native_request_ids", ids)
+    llm = SimpleNamespace(abort=AsyncMock())
+
+    async def serve(*args):
+        assert ids == {"pd-native"}
+        await server._interrupt_pd_requests(llm)
+        if fails:
+            raise RuntimeError("response failed")
+        return "partial-output"
+
+    monkeypatch.setattr(server, "_original_serve_tokens_full_generator", serve)
+    request = SimpleNamespace(
+        sampling_params=SimpleNamespace(extra_args={"kv_transfer_params": {}})
+    )
+    call = server._capture_token_request_output_timing(
+        None, request, None, "pd-native", None, None
+    )
+    if fails:
+        with pytest.raises(RuntimeError, match="response failed"):
+            await call
+    else:
+        assert await call == "partial-output"
+    llm.abort.assert_awaited_once_with(["pd-native"])
+    assert not ids
+
+
+@pytest.mark.asyncio
+async def test_pd_quiesce_aborts_then_waits_for_all_kv_exports(monkeypatch):
+    """The producer fence cannot be skipped even after native abort returns."""
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    monkeypatch.setattr(server, "_pd_active_requests", 1)
+    reset = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(server, "_reset_pd_prefix_cache", reset)
+
+    async def interrupt_request(llm):
+        monkeypatch.setattr(server, "_pd_active_requests", 0)
+
+    interrupt = AsyncMock(side_effect=interrupt_request)
+    monkeypatch.setattr(server, "_interrupt_pd_requests", interrupt)
+
+    async def pause(**kwargs):
+        assert reset.await_count == 2
+
+    llm = SimpleNamespace(
+        pause_generation=AsyncMock(side_effect=pause), reset_mm_cache=AsyncMock()
+    )
+    request = SimpleNamespace(
+        json=AsyncMock(return_value={"timeout": 2}),
+        app=SimpleNamespace(state=SimpleNamespace(engine_client=llm)),
+    )
+    assert await server.areal_pd_quiesce(request) == {"quiescent": True}
+    interrupt.assert_awaited_once_with(llm)
+    llm.pause_generation.assert_awaited_once()
+    assert not server._generation_run_event.is_set()
+    server._generation_run_event.set()
+
+
 def _image_b64() -> str:
     buf = BytesIO()
     Image.new("RGB", (4, 4), (10, 20, 30)).save(buf, format="PNG")
