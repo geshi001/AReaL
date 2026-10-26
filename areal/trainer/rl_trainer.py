@@ -1030,9 +1030,12 @@ class PPOTrainer:
                 self.actor.set_version(new_version)
                 if self.critic is not None:
                     self.critic.set_version(new_version)
-                self.rollout.set_version(new_version)
-                if self.eval_rollout is not None:
-                    self.eval_rollout.set_version(new_version)
+                # The PD transaction already published physical and workflow
+                # versions before reopening admission; do not repeat its RPCs.
+                if not self._pd_weight_update_metas:
+                    self.rollout.set_version(new_version)
+                    if self.eval_rollout is not None:
+                        self.eval_rollout.set_version(new_version)
 
             with (
                 stats_tracker.record_timing("eval"),
