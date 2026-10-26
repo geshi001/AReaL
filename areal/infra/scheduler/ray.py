@@ -1681,6 +1681,19 @@ class RayScheduler(Scheduler):
             raise WorkerNotFoundError(f"Target role '{target_role}' not found for fork")
 
         target_workers = self._workers[target_role]
+        if job.target_worker_indices is not None:
+            indices = job.target_worker_indices
+            if (
+                not indices
+                or len(set(indices)) != len(indices)
+                or any(index < 0 or index >= len(target_workers) for index in indices)
+            ):
+                raise WorkerCreationError(
+                    role,
+                    "Invalid target subset",
+                    "Parent worker indices must be unique and in range",
+                )
+            target_workers = [target_workers[index] for index in indices]
         if len(target_workers) % num_workers != 0:
             raise WorkerCreationError(
                 role,

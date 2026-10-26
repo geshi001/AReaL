@@ -151,6 +151,7 @@ class PPOTrainer:
             rollout_backend(config.rollout), name="rollout"
         )
         self._should_offload_rollout = self._is_actor_rollout_colocated(config)
+        self._pd_colocated_asleep = False
         self._should_offload_actor = (
             self._should_offload_rollout or config.actor.offload
         )
@@ -526,9 +527,23 @@ class PPOTrainer:
             return
         # One transaction: never let one pool resume on an old/new mixed fleet.
         # A failed leg deliberately leaves both pools closed (no finally-resume).
-        call_maybe_async(self.rollout.pause_generation)
+        if not self._pd_colocated_asleep:
+            call_maybe_async(self.rollout.pause_generation)
+            if self._should_offload_rollout:
+                self.rollout.offload()
+                self._pd_colocated_asleep = True
+        if self._should_offload_rollout:
+            # Keep KV asleep while actor and inference weights coexist.
+            # CPU-staged transport permits partial pools without duplicate
+            # physical devices in a device communicator or a full IPC bijection.
+            self.rollout.onload(tags=["weights"])
+            self._onload_model(self.actor, role="actor")
         for meta in self._pd_weight_update_metas:
             self.actor.update_weights(meta.with_version(version))
+        if self._should_offload_rollout:
+            self._offload_model(self.actor, role="actor")
+            self.rollout.onload(tags=["kv_cache"])
+            self._pd_colocated_asleep = False
         call_maybe_async(self.rollout.publish_pd_version, version)
         self.rollout.set_version(version)
         if self.eval_rollout is not None:
@@ -697,7 +712,7 @@ class PPOTrainer:
                 category=Category.INSTR,
             ),
         ):
-            if not self._should_offload_rollout:
+            if not self._should_offload_rollout or self.config.rollout.pd is not None:
                 call_maybe_async(rollout.pause_generation)
 
         with (
@@ -708,6 +723,8 @@ class PPOTrainer:
             ),
         ):
             rollout.offload()
+            if self.config.rollout.pd is not None and self._should_offload_rollout:
+                self._pd_colocated_asleep = True
 
     def _onload_rollout(self, is_eval: bool = False) -> None:
         cleanup_error: Exception | None = None
