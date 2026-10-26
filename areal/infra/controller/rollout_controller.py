@@ -1438,13 +1438,26 @@ class RolloutController:
             # their KV. Closing D first strands P exports at the version fence.
             # Both pools must be quiescent before either updates weights.
             await self._prefill_rpc("pd_control", operation="freeze", max_retries=1)
-            await self._prefill_rpc(
-                "pd_control",
-                operation="quiesce",
-                timeout=self.config.request_timeout * 0.9,
-                http_timeout=self.config.request_timeout,
-                max_retries=1,
-            )
+
+            async def drain_prefill():
+                await self._prefill_rpc(
+                    "pd_control",
+                    operation="quiesce",
+                    timeout=self.config.request_timeout * 0.9,
+                    http_timeout=self.config.request_timeout,
+                    max_retries=1,
+                )
+
+            # D must keep accepting the last P exports, but not finish an entire
+            # completion before updating. Repeated aborts also cover requests
+            # arriving between the P HTTP response and D engine registration.
+            async with asyncio.TaskGroup() as group:
+                prefill = group.create_task(drain_prefill())
+                while not prefill.done():
+                    await self._collective_rpc_async(
+                        "pd_control", operation="interrupt", max_retries=1
+                    )
+                    await asyncio.sleep(0.1)
             await self._collective_rpc_async(
                 "pd_control",
                 operation="quiesce",
@@ -1457,14 +1470,17 @@ class RolloutController:
 
     async def continue_generation(self):
         if self.config.pd is not None:
-            await self._prefill_rpc("continue_generation")
-        await self._collective_rpc_async("continue_generation")
+            await self._pd_collective_rpc("continue_generation")
+        else:
+            await self._collective_rpc_async("continue_generation")
+
+    async def _pd_collective_rpc(self, method: str, **kwargs) -> None:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._prefill_rpc(method, **kwargs))
+            group.create_task(self._collective_rpc_async(method, **kwargs))
 
     async def publish_pd_version(self, version: int) -> None:
-        await self._prefill_rpc(
-            "pd_control", operation="version", version=version, max_retries=1
-        )
-        await self._collective_rpc_async(
+        await self._pd_collective_rpc(
             "pd_control", operation="version", version=version, max_retries=1
         )
 
