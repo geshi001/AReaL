@@ -21,6 +21,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
     generate as _decorated_generate,
 )
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
+from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 from vllm.entrypoints.serve.utils.api_utils import (
     cli_env_setup,
@@ -54,6 +55,14 @@ _generation_run_event = asyncio.Event()
 _generation_run_event.set()  # Initially not paused
 _pd_policy_version = 0
 _pd_active_requests = 0
+_pd_native_request_ids: set[str] = set()
+
+
+async def _interrupt_pd_requests(llm) -> None:
+    # Abort through vLLM so callers receive accumulated tokens and logprobs.
+    # Keep the scheduler running for asynchronous Mooncake receive/DONE cleanup.
+    if _pd_native_request_ids:
+        await llm.abort(list(_pd_native_request_ids))
 
 
 async def _reset_pd_prefix_cache(llm) -> bool:
@@ -92,6 +101,12 @@ async def areal_pd_version(raw_request: Request):
     return {"version": _pd_policy_version}
 
 
+@router.post("/areal_pd/interrupt")
+async def areal_pd_interrupt(raw_request: Request):
+    await _interrupt_pd_requests(raw_request.app.state.engine_client)
+    return {"interrupted": True}
+
+
 @router.post("/areal_pd/quiesce")
 async def areal_pd_quiesce(raw_request: Request):
     """Freeze admission, then drain producer exports through normal KV cleanup.
@@ -107,6 +122,8 @@ async def areal_pd_quiesce(raw_request: Request):
     try:
         async with asyncio.timeout(timeout):
             while _pd_active_requests:
+                # A request can be registered after the first abort snapshot.
+                await _interrupt_pd_requests(llm)
                 await asyncio.sleep(0.1)
             while not await _reset_pd_prefix_cache(llm):
                 await asyncio.sleep(0.5)
@@ -122,6 +139,35 @@ async def areal_pd_quiesce(raw_request: Request):
     return {"quiescent": True}
 
 
+_original_serve_tokens_full_generator = ServingTokens.serve_tokens_full_generator
+
+
+async def _capture_token_request_output_timing(
+    self,
+    request,
+    result_generator,
+    request_id,
+    model_name,
+    request_metadata,
+):
+    is_pd = "kv_transfer_params" in (request.sampling_params.extra_args or {})
+    if is_pd:
+        _pd_native_request_ids.add(request_id)
+    try:
+        return await _original_serve_tokens_full_generator(
+            self,
+            request,
+            result_generator,
+            request_id,
+            model_name,
+            request_metadata,
+        )
+    finally:
+        if is_pd:
+            _pd_native_request_ids.discard(request_id)
+
+
+ServingTokens.serve_tokens_full_generator = _capture_token_request_output_timing
 
 class UpdateWeightsRequest(OpenAIBaseModel):
     # The model path with the new weights

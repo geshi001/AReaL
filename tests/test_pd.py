@@ -474,6 +474,95 @@ async def test_pd_transport_never_submits_decode_without_current_kv(
 
 
 @pytest.mark.asyncio
+async def test_pd_interrupted_generation_keeps_token_logprob_version_alignment(
+    monkeypatch,
+):
+    """A D segment resumes with exact accepted IDs under the new version."""
+    from areal.api.cli_args import GenerationHyperparameters
+    from areal.api.io_struct import ModelRequest
+    from areal.engine.vllm_remote import VLLMBackend
+    from areal.infra import remote_inf_engine
+    from areal.infra.pd import SESSION_INDEX_KEY
+
+    engine = remote_inf_engine.RemoteInfEngine(InferenceEngineConfig(), VLLMBackend())
+    engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+    engine._pd_transport = transport
+    requests = []
+
+    async def generate(**kwargs):
+        requests.append(copy.deepcopy(kwargs))
+        first = len(requests) == 1
+        engine.set_version(1)
+        return {
+            "choices": [
+                {
+                    "finish_reason": "abort" if first else "stop",
+                    "token_ids": [11, 12] if first else [13],
+                    "logprobs": {
+                        "content": [
+                            {"logprob": p} for p in ([-0.1, -0.2] if first else [-0.3])
+                        ]
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr(transport, "generate", generate)
+    monkeypatch.setattr(
+        remote_inf_engine.workflow_context,
+        "get_aiohttp_session",
+        AsyncMock(return_value=None),
+    )
+    response = await engine.agenerate(
+        ModelRequest(
+            input_ids=[1, 2],
+            metadata={SESSION_INDEX_KEY: 23},
+            gconfig=GenerationHyperparameters(max_tokens=16, max_new_tokens=5),
+        )
+    )
+    assert requests[1]["payload"]["token_ids"] == [1, 2, 11, 12]
+    assert requests[1]["payload"]["sampling_params"]["max_tokens"] == 3
+    assert [r["version"] for r in requests] == [0, 1]
+    assert [r["session_index"] for r in requests] == [23, 23]
+    assert response.input_tokens == [1, 2]
+    assert response.output_tokens == [11, 12, 13]
+    assert response.output_logprobs == [-0.1, -0.2, -0.3]
+    assert response.output_versions == [0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_pd_prefill_abort_drops_transport_token_without_submitting_decode(
+    monkeypatch,
+):
+    """Interrupted P work retries without leaking its one transport token."""
+    send = AsyncMock(
+        return_value={
+            "choices": [
+                {
+                    "finish_reason": "abort",
+                    "token_ids": [17],
+                    "logprobs": {"content": [{"logprob": -0.5}]},
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+    result = await transport.generate(
+        session=None,
+        payload={"sampling_params": {}},
+        session_index=0,
+        version=0,
+        timeout=10,
+    )
+    assert result["choices"] == [
+        {"finish_reason": "abort", "token_ids": [], "logprobs": {"content": []}}
+    ]
+    assert send.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_pd_transport_cancellation_during_prefill_does_not_submit_decode(
     monkeypatch,
 ):
@@ -557,6 +646,7 @@ async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
         calls.append(("p", method, kwargs))
         if kwargs.get("operation") == "quiesce":
             assert not decode_frozen
+            await asyncio.sleep(0.01)
             pending_exports = 0
 
     async def d(method, **kwargs):
@@ -569,11 +659,18 @@ async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
     controller._prefill_rpc = p
     controller._collective_rpc_async = d
     await controller.pause_generation()
-    assert [(pool, kwargs["operation"]) for pool, _, kwargs in calls] == [
+    assert [
+        (pool, kwargs["operation"])
+        for pool, _, kwargs in calls
+        if kwargs["operation"] != "interrupt"
+    ] == [
         ("p", "freeze"),
         ("p", "quiesce"),
         ("d", "quiesce"),
     ]
+    assert any(
+        pool == "d" and kwargs["operation"] == "interrupt" for pool, _, kwargs in calls
+    )
     calls.clear()
     await controller.update_weights_from_awex(
         WeightUpdateMeta(type="awex", pd_pool="prefill")
@@ -581,6 +678,31 @@ async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
     assert [(pool, method) for pool, method, _ in calls] == [
         ("p", "update_weights_from_awex")
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["publish_pd_version", "continue_generation"])
+async def test_pd_publication_and_resume_overlap_pool_rpcs(pd_config, method):
+    """Already-quiescent P/D pools need no serialized control round trips."""
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    started = {role: asyncio.Event() for role in ("p", "d")}
+
+    async def call(role, other, rpc, **kwargs):
+        if method == "publish_pd_version":
+            assert rpc == "pd_control"
+            assert kwargs["operation"] == "version" and kwargs["version"] == 2
+        else:
+            assert rpc == "continue_generation"
+        started[role].set()
+        await started[other].wait()
+
+    controller._prefill_rpc = lambda rpc, **kw: call("p", "d", rpc, **kw)
+    controller._collective_rpc_async = lambda rpc, **kw: call("d", "p", rpc, **kw)
+    async with asyncio.timeout(2):
+        if method == "publish_pd_version":
+            await controller.publish_pd_version(2)
+        else:
+            await controller.continue_generation()
 
 
 @pytest.mark.asyncio
