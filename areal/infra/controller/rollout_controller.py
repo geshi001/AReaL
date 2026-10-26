@@ -167,6 +167,14 @@ class RolloutController:
     def _prefill_engine_name(self, rank: int) -> str:
         return f"{self._worker_role}-prefill/{rank}"
 
+    def _pd_target_worker_indices(self, *, prefill: bool) -> list[int] | None:
+        if self.config.pd is None or self.config.scheduling_strategy.target != "actor":
+            return None
+        p_size = ModelAllocation.from_str(self.config.pd.prefill.backend).world_size
+        if prefill:
+            return list(range(p_size))
+        return list(range(p_size, p_size + self.rollout_alloc.world_size))
+
     def initialize(
         self,
         role: str,
@@ -216,6 +224,7 @@ class RolloutController:
             tasks=[sch_spec for _ in range(dp_size)],
             scheduling_strategy=self.config.scheduling_strategy,
             role=self._worker_role,
+            target_worker_indices=self._pd_target_worker_indices(prefill=False),
         )
 
         # Call async scheduler methods synchronously
@@ -407,6 +416,7 @@ class RolloutController:
             tasks=[spec] * alloc.parallel.dp_size,
             scheduling_strategy=config.scheduling_strategy,
             role=role,
+            target_worker_indices=self._pd_target_worker_indices(prefill=True),
         )
         self.scheduler.create_workers(job=job)
         self._pd_created_roles.add(role)
@@ -1395,9 +1405,10 @@ class RolloutController:
 
     def offload(self) -> None:
         """Offload rollout model memory on all inference workers."""
+        # Consumers must disconnect their KV peers before producers unmap KV.
+        self._collective_rpc("offload")
         if self.prefill_workers:
             run_async_task(self._prefill_rpc, "offload")
-        self._collective_rpc("offload")
 
     def onload(self, tags: list[str] | None = None) -> None:
         """Onload rollout model memory on all inference workers."""

@@ -959,6 +959,67 @@ async def test_async_forks_prepare_roles_on_one_event_loop(tmp_path, monkeypatch
     assert results == [[f"{role}/0"] for role in roles]
 
 
+def test_grouped_forks_select_disjoint_parent_device_subsets(tmp_path, monkeypatch):
+    """P3 x32 and D2 x32 share all 160 actor devices without overlap."""
+    scheduler = _scheduler(tmp_path, n_gpus_per_node=16)
+    launchers = [Mock() for _ in range(10)]
+    parents = [_worker_info(f"actor/{i}") for i in range(160)]
+    for index, parent in enumerate(parents):
+        parent.launchers = [launchers[index // 16]]
+        parent.gpu_devices = [str(index % 16)]
+    scheduler._workers["actor"] = parents
+    captured = {}
+
+    async def create(role, target, groups, specs, command):
+        assert target == "actor"
+        assert all(spec.gpu == 32 for spec in specs)
+        captured[role] = groups
+        return [f"{role}/{i}" for i in range(len(groups))]
+
+    monkeypatch.setattr(scheduler, "_create_forked_workers_async", create)
+    for role, indices, count in (
+        ("rollout-prefill", range(96), 3),
+        ("rollout", range(96, 160), 2),
+    ):
+        scheduler.fork_workers(
+            Job(
+                role=role,
+                replicas=count,
+                tasks=[SchedulingSpec(gpu=32)],
+                scheduling_strategy=SchedulingStrategy(
+                    type="colocation", target="actor"
+                ),
+                target_worker_indices=list(indices),
+            )
+        )
+    assert [
+        w.task_index for group in captured["rollout-prefill"] for w in group
+    ] == list(range(96))
+    assert [w.task_index for group in captured["rollout"] for w in group] == list(
+        range(96, 160)
+    )
+    assert all(len(group) == 32 for groups in captured.values() for group in groups)
+
+
+@pytest.mark.parametrize("indices", [[], [0, 0], [-1], [2]])
+def test_grouped_forks_reject_invalid_parent_subset(tmp_path, indices):
+    """Duplicated or nonexistent parent devices cannot silently overlap pools."""
+    scheduler = _scheduler(tmp_path)
+    scheduler._workers["actor"] = [_worker_info("actor/0"), _worker_info("actor/1")]
+    with pytest.raises(WorkerCreationError, match="Invalid target subset"):
+        scheduler.fork_workers(
+            Job(
+                role="rollout",
+                replicas=1,
+                tasks=[SchedulingSpec(gpu=1)],
+                scheduling_strategy=SchedulingStrategy(
+                    type="colocation", target="actor"
+                ),
+                target_worker_indices=indices,
+            )
+        )
+
+
 def test_create_workers_with_non_fork_colocation_reuses_target_workers(tmp_path):
     """Test non-fork colocation reuses existing target workers."""
     scheduler = _scheduler(tmp_path)
