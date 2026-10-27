@@ -533,10 +533,7 @@ class PPOTrainer:
                 self.rollout.offload()
                 self._pd_colocated_asleep = True
         if self._should_offload_rollout:
-            # Keep KV asleep while actor and inference weights coexist.
-            # CPU-staged transport permits partial pools without duplicate
-            # physical devices in a device communicator or a full IPC bijection.
-            self.rollout.onload(tags=["weights"])
+            # IPC readers wake their weights after every actor has offloaded.
             self._onload_model(self.actor, role="actor")
         for meta in self._pd_weight_update_metas:
             self.actor.update_weights(meta.with_version(version))

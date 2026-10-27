@@ -2687,10 +2687,11 @@ class AwexConfig:
 
 @dataclass
 class PDPipelinePoolConfig:
-    """One PD pool; backend is required and dicts override shared vLLM/Awex config.
+    """One PD pool; backend is required and vLLM overrides shared runtime config.
 
     The allocation's DP counts external instances; its TP counts all devices
     per instance. Runtime internal DP/TP are specified in ``vllm`` overrides.
+    Awex settings must use the shared experiment configuration.
     """
 
     backend: str = ""
@@ -2703,8 +2704,8 @@ class PDConfig:
     """Ascend Mooncake P/D pools for v1 single-controller execution (PP1).
 
     Prefill TP must be a multiple of decode TP. Training currently requires
-    Megatron/Awex with one independent meta server per pool. Separation uses
-    HCCL; physical actor colocation uses CPU-staged Gloo and vLLM sleep mode.
+    Megatron/Awex with one shared P/D reader fleet. Separation uses HCCL;
+    physical actor colocation also uses local IPC.
     """
 
     prefill: PDPipelinePoolConfig = field(default_factory=PDPipelinePoolConfig)

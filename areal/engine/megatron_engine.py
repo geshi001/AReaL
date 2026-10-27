@@ -3827,7 +3827,11 @@ class MegatronEngine(TrainEngine):
         step_id = meta.version if meta.version is not None else self.get_version()
         writer.set_global_step(step_id)
 
-        if not meta.enable_colocate_mode and meta.pd_pool is None:
+        if (
+            not meta.enable_colocate_mode
+            and meta.pd_pool is None
+            and meta.reader_world_sizes is None
+        ):
             if dist.get_rank() == 0:
                 self.rollout_engine.pause_generation()
 
@@ -3859,6 +3863,7 @@ class MegatronEngine(TrainEngine):
         if (
             not meta.enable_colocate_mode
             and meta.pd_pool is None
+            and meta.reader_world_sizes is None
             and dist.get_rank() == 0
         ):
             self.rollout_engine.continue_generation()

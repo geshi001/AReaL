@@ -42,7 +42,7 @@ from areal.infra.pd import (
     validate_pd,
 )
 from areal.trainer.rl_trainer import PPOTrainer
-from areal.utils.awex_runtime import AwexRuntimeHandle, prepare_awex_runtime
+from areal.utils.awex_runtime import prepare_awex_runtime
 
 
 def test_pd_session_round_robin_visits_instances_before_internal_ranks():
@@ -270,12 +270,10 @@ def pd_config(monkeypatch):
                     "enforce_eager": True,
                     "compilation_config": None,
                 },
-                awex={"meta_server_addr": "p-meta:10001"},
             ),
             decode=PDPipelinePoolConfig(
                 backend="vllm:d28t4",
                 vllm={"data_parallel_size": 2, "tensor_parallel_size": 2},
-                awex={"meta_server_addr": "d-meta:10002"},
             ),
         ),
         scheduling_spec=(spec,),
@@ -286,7 +284,11 @@ def pd_config(monkeypatch):
             model="test-model",
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         ),
-        awex=AwexConfig(device_backend="npu", comm_backend="hccl"),
+        awex=AwexConfig(
+            device_backend="npu",
+            comm_backend="hccl",
+            meta_server_addr="shared-meta:10001",
+        ),
         actor=SimpleNamespace(
             backend="megatron:d2p4t2c4",
             _version="v1",
@@ -343,6 +345,7 @@ def test_pd_config_supports_structured_yaml_roundtrip(pd_config):
         ("allocation", "allocation must match"),
         ("pipeline", "PP=1"),
         ("transport", "Megatron.*Awex"),
+        ("pool_awex", "one shared awex"),
         ("destroy", "AWEX_DESTROY_PG_AFTER_UPDATE"),
     ],
 )
@@ -356,23 +359,28 @@ def test_pd_validation_rejects_unsupported_config_before_launch(pd_config, case,
         )
     elif case == "transport":
         pd_config.actor.weight_update_mode = "xccl"
+    elif case == "pool_awex":
+        pd_config.rollout.pd.prefill.awex["meta_server_addr"] = "p-meta:10001"
     else:
         pd_config.rollout.scheduling_spec[0].env_vars.clear()
     with pytest.raises(ValueError, match=match):
         validate_pd(pd_config, training=True)
 
 
-def test_pd_awex_metadata_isolates_pool_sessions_and_receiver_namespaces(pd_config):
-    """Heterogeneous pools never register readers with the same meta server."""
-    prefill, decode = pd_weight_update_metas(pd_config)
-    assert (prefill.pd_pool, prefill.meta_server_addr) == ("prefill", "p-meta:10001")
-    assert (decode.pd_pool, decode.meta_server_addr) == ("decode", "d-meta:10002")
-    assert prefill.comm_backend == decode.comm_backend == "hccl"
-    assert prefill.with_version(7).pd_pool == "prefill"
+def test_pd_separation_uses_shared_fleet(pd_config):
+    """One session covers asymmetric P/D replicas on separate devices."""
+    validate_pd(pd_config, training=True)
+    (meta,) = pd_weight_update_metas(pd_config)
+    assert meta.meta_server_addr == "shared-meta:10001"
+    assert meta.comm_backend == "hccl"
+    assert meta.reader_world_sizes == [8, 8] + [4] * 28
+    assert not meta.enable_colocate_mode
+    assert meta.pd_pool is None
+    assert meta.with_version(7).reader_world_sizes == meta.reader_world_sizes
 
 
 def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
-    """Physical colocation does not imply per-pool Awex IPC colocation."""
+    """The union of P/D readers covers actors in one IPC/HCCL domain."""
     pd_config.scheduler = SimpleNamespace(type="ray")
     pd_config.enable_offload = True
     pd_config.vllm.enable_sleep_mode = True
@@ -380,14 +388,43 @@ def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
     pd_config.rollout.scheduling_strategy = SchedulingStrategy(
         type="colocation", target="actor"
     )
-    pd_config.awex.comm_backend = "gloo"
+    pd_config.awex.enable_colocate_mode = True
     validate_pd(pd_config, training=True)
     controller = RolloutController(Mock(), pd_config.rollout, Mock())
     assert controller._pd_target_worker_indices(prefill=True) == list(range(16))
     assert controller._pd_target_worker_indices(prefill=False) == list(range(16, 128))
-    pd_config.awex.enable_colocate_mode = True
-    with pytest.raises(ValueError, match="per-pool IPC"):
-        validate_pd(pd_config, training=True)
+    (meta,) = pd_weight_update_metas(pd_config)
+    assert meta.pd_pool is None
+    assert sum(meta.reader_world_sizes) == 128
+    assert meta.enable_colocate_mode
+
+
+@pytest.mark.asyncio
+async def test_pd_shared_awex_updates_both_reader_types(pd_config):
+    """Both pools enter the same transaction with distinct external engine IDs."""
+    from areal.engine.vllm_remote import VLLMBackend
+
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    controller.prefill_workers = [Mock() for _ in range(3)]
+    controller._prefill_rpc = AsyncMock()
+    controller._collective_rpc_async = AsyncMock()
+    meta = WeightUpdateMeta(type="awex", reader_world_sizes=[32] * 5)
+    await controller.update_weights_from_awex(meta, step_id=2)
+    p_meta = controller._prefill_rpc.call_args.kwargs["meta"]
+    d_meta = controller._collective_rpc_async.call_args.kwargs["meta"]
+    p = (
+        VLLMBackend()
+        .build_awex_init_request(p_meta, engine_rank=0, num_engines=3)
+        .payload
+    )
+    d = (
+        VLLMBackend()
+        .build_awex_init_request(d_meta, engine_rank=1, num_engines=2)
+        .payload
+    )
+    assert (p["engine_rank"], d["engine_rank"]) == (0, 4)
+    assert p["num_engines"] == d["num_engines"] == 5
+    assert p["reader_world_sizes"] == d["reader_world_sizes"] == [32] * 5
 
 
 @pytest.mark.parametrize("fault", ["coverage", "sleep", "offload"])
@@ -442,43 +479,22 @@ def test_pd_kv_ports_reserve_the_entire_dp_tp_span(monkeypatch):
         sock.close.assert_not_called()
 
 
-def test_pd_auto_meta_servers_are_independently_owned(pd_config, monkeypatch):
-    """Closing the runtime closes both holders, not just Awex's last singleton."""
-    monkeypatch.setenv("AWEX_META_SERVER_ADDR", "legacy-meta:9000")
-    for role in ("prefill", "decode"):
-        getattr(pd_config.rollout.pd, role).awex["meta_server_addr"] = "auto"
-    p = AwexRuntimeHandle(meta_server_addr="p-meta:1")
-    d = AwexRuntimeHandle(meta_server_addr="d-meta:2")
-    p.close = Mock()
-    d.close = Mock()
+def test_pd_shared_fleet_starts_one_meta_server(pd_config, monkeypatch):
+    """Default separation PD follows the shared runtime lifecycle."""
+    pd_config.awex.meta_server_addr = "auto"
+    monkeypatch.delenv("AREAL_AWEX_META_SERVER_ADDR", raising=False)
+    monkeypatch.delenv("AWEX_META_SERVER_ADDR", raising=False)
+    start = Mock(return_value=("shared-meta", 1234))
+    stop = Mock(return_value=True)
     monkeypatch.setattr(
-        "areal.utils.awex_runtime._start_pd_meta_server", Mock(side_effect=[p, d])
+        "areal.utils.awex_runtime._import_meta_server_fns", lambda: (start, stop)
     )
     handle = prepare_awex_runtime(pd_config)
-    assert handle.pools == {"prefill": p, "decode": d}
-    assert pd_config.rollout.pd.prefill.awex["meta_server_addr"] == "p-meta:1"
-    assert pd_config.rollout.pd.decode.awex["meta_server_addr"] == "d-meta:2"
+    (meta,) = pd_weight_update_metas(pd_config)
+    assert handle.meta_server_addr == meta.meta_server_addr == "shared-meta:1234"
+    start.assert_called_once()
     handle.close()
-    p.close.assert_called_once()
-    d.close.assert_called_once()
-
-
-def test_pd_auto_meta_start_failure_cleans_up_without_publishing_dead_address(
-    pd_config, monkeypatch
-):
-    """A failed second pool must leave a retryable config and stop the first."""
-    for role in ("prefill", "decode"):
-        getattr(pd_config.rollout.pd, role).awex["meta_server_addr"] = "auto"
-    p = AwexRuntimeHandle(meta_server_addr="p-meta:1")
-    p.close = Mock()
-    monkeypatch.setattr(
-        "areal.utils.awex_runtime._start_pd_meta_server",
-        Mock(side_effect=[p, RuntimeError("failed")]),
-    )
-    with pytest.raises(RuntimeError, match="failed"):
-        prepare_awex_runtime(pd_config)
-    p.close.assert_called_once()
-    assert pd_config.rollout.pd.prefill.awex["meta_server_addr"] == "auto"
+    stop.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -747,7 +763,7 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
 
 
 @pytest.mark.asyncio
-async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
+async def test_pd_controller_drains_prefill_before_decode_and_updates_shared_fleet(
     pd_config,
 ):
     """D must accept the last P exports before either pool updates weights."""
@@ -787,11 +803,13 @@ async def test_pd_controller_drains_prefill_before_decode_and_updates_one_pool(
         pool == "d" and kwargs["operation"] == "interrupt" for pool, _, kwargs in calls
     )
     calls.clear()
+    controller.prefill_workers = [Mock()]
     await controller.update_weights_from_awex(
-        WeightUpdateMeta(type="awex", pd_pool="prefill")
+        WeightUpdateMeta(type="awex", reader_world_sizes=[8, 4])
     )
     assert [(pool, method) for pool, method, _ in calls] == [
-        ("p", "update_weights_from_awex")
+        ("p", "update_weights_from_awex"),
+        ("d", "update_weights_from_awex"),
     ]
 
 
@@ -923,38 +941,76 @@ async def test_pd_initialization_joins_sibling_cancellation_before_rollback(
     assert sibling_stopped.is_set()
 
 
+@pytest.mark.parametrize(
+    "metadata,manages_generation",
+    [
+        ({}, True),
+        ({"pd_pool": "prefill"}, False),
+        ({"reader_world_sizes": [16, 16]}, False),
+        ({"enable_colocate_mode": True}, False),
+    ],
+)
+def test_awex_engine_leaves_pd_generation_control_to_trainer(
+    monkeypatch, metadata, manages_generation
+):
+    """Shared separation must not resume generation before version publication."""
+    pytest.importorskip("megatron.core")
+    from areal.engine import megatron_engine
+
+    meta = WeightUpdateMeta(
+        type="awex",
+        meta_server_addr="shared-meta:1234",
+        comm_backend="hccl",
+        version=7,
+        **metadata,
+    )
+    writer = Mock()
+    rollout = Mock()
+    engine = SimpleNamespace(
+        _awex_writers={meta.meta_server_addr: writer},
+        rollout_engine=rollout,
+        cpu_group=object(),
+    )
+    monkeypatch.setattr(megatron_engine.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(megatron_engine.dist, "barrier", Mock())
+    monkeypatch.setattr(megatron_engine.current_platform, "synchronize", Mock())
+    megatron_engine.MegatronEngine._update_weights_from_awex(engine, meta)
+    assert rollout.pause_generation.call_count == int(manages_generation)
+    assert rollout.continue_generation.call_count == int(manages_generation)
+    rollout.update_weights_from_awex.return_value.result.assert_called_once()
+    writer.write_weights.assert_called_once()
+
+
 def test_pd_weight_update_failure_never_publishes_or_resumes():
-    """A failed D leg must leave the entire fleet closed, not half updated."""
+    """A failed fleet update must leave generation paused at the old version."""
     trainer = object.__new__(PPOTrainer)
     trainer._pd_colocated_asleep = False
     trainer._should_offload_rollout = False
     trainer._pd_weight_update_metas = [
-        WeightUpdateMeta(type="awex", pd_pool="prefill"),
-        WeightUpdateMeta(type="awex", pd_pool="decode"),
+        WeightUpdateMeta(type="awex", reader_world_sizes=[8, 4]),
     ]
     trainer.rollout = Mock()
     trainer.actor = Mock()
-    trainer.actor.update_weights.side_effect = [None, RuntimeError("D failed")]
+    trainer.actor.update_weights.side_effect = RuntimeError("fleet failed")
     trainer.eval_rollout = None
-    with pytest.raises(RuntimeError, match="D failed"):
+    with pytest.raises(RuntimeError, match="fleet failed"):
         trainer._update_rollout_weights(2)
     trainer.rollout.pause_generation.assert_called_once()
     trainer.rollout.publish_pd_version.assert_not_called()
     trainer.rollout.continue_generation.assert_not_called()
 
 
-def test_pd_weight_update_publishes_after_both_pools_before_resume():
+def test_pd_weight_update_publishes_after_shared_fleet_before_resume():
     """Both workflow clients and the physical servers see the committed version."""
     events = []
     trainer = object.__new__(PPOTrainer)
     trainer._pd_colocated_asleep = False
     trainer._should_offload_rollout = False
     trainer._pd_weight_update_metas = [
-        WeightUpdateMeta(type="awex", pd_pool="prefill"),
-        WeightUpdateMeta(type="awex", pd_pool="decode"),
+        WeightUpdateMeta(type="awex", reader_world_sizes=[8, 4]),
     ]
     trainer.actor = SimpleNamespace(
-        update_weights=lambda meta: events.append((meta.pd_pool, meta.version))
+        update_weights=lambda meta: events.append(("update", meta.version))
     )
     trainer.rollout = SimpleNamespace(
         pause_generation=lambda: events.append("pause"),
@@ -968,8 +1024,7 @@ def test_pd_weight_update_publishes_after_both_pools_before_resume():
     trainer._update_rollout_weights(2)
     assert events == [
         "pause",
-        ("prefill", 2),
-        ("decode", 2),
+        ("update", 2),
         ("publish", 2),
         ("clients", 2),
         ("eval", 2),
@@ -979,17 +1034,15 @@ def test_pd_weight_update_publishes_after_both_pools_before_resume():
 
 @pytest.mark.parametrize("already_asleep", [False, True])
 def test_pd_colocated_update_releases_actor_before_waking_kv(already_asleep):
-    """Keep KV released across both writers; never sleep the same pages twice."""
+    """Keep KV released across the fleet update; never sleep the same pages twice."""
     events = []
     trainer = object.__new__(PPOTrainer)
     trainer._should_offload_rollout = True
     trainer._pd_colocated_asleep = already_asleep
     trainer._pd_weight_update_metas = [
-        WeightUpdateMeta(type="awex", pd_pool=pool) for pool in ("prefill", "decode")
+        WeightUpdateMeta(type="awex", reader_world_sizes=[32, 16, 16, 16]),
     ]
-    trainer.actor = SimpleNamespace(
-        update_weights=lambda meta: events.append(meta.pd_pool)
-    )
+    trainer.actor = SimpleNamespace(update_weights=lambda meta: events.append("update"))
     trainer.rollout = SimpleNamespace(
         pause_generation=lambda: events.append("quiesce"),
         offload=lambda: events.append("sleep"),
@@ -1003,10 +1056,8 @@ def test_pd_colocated_update_releases_actor_before_waking_kv(already_asleep):
     trainer.eval_rollout = None
     trainer._update_rollout_weights(2)
     assert events == ([] if already_asleep else ["quiesce", "sleep"]) + [
-        ("wake", ["weights"]),
         "actor-onload",
-        "prefill",
-        "decode",
+        "update",
         "actor-offload",
         ("wake", ["kv_cache"]),
         "publish",
