@@ -324,7 +324,7 @@ def test_pd_awex_metadata_isolates_pool_sessions_and_receiver_namespaces(pd_conf
 
 
 def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
-    """Physical colocation does not imply per-pool Awex IPC colocation."""
+    """The union of P/D readers covers actors in one IPC/HCCL domain."""
     pd_config.scheduler = SimpleNamespace(type="ray")
     pd_config.enable_offload = True
     pd_config.vllm.enable_sleep_mode = True
@@ -332,20 +332,53 @@ def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
     pd_config.rollout.scheduling_strategy = SchedulingStrategy(
         type="colocation", target="actor"
     )
-    pd_config.awex.comm_backend = "gloo"
+    pd_config.awex.enable_colocate_mode = True
+    pd_config.rollout.pd.prefill.awex.clear()
+    pd_config.rollout.pd.decode.awex.clear()
     validate_pd(pd_config, training=True)
     controller = RolloutController(Mock(), pd_config.rollout, Mock())
     assert controller._pd_target_worker_indices(prefill=True) == list(range(16))
     assert controller._pd_target_worker_indices(prefill=False) == list(range(16, 128))
-    pd_config.awex.enable_colocate_mode = True
-    with pytest.raises(ValueError, match="per-pool IPC"):
-        validate_pd(pd_config, training=True)
+    (meta,) = pd_weight_update_metas(pd_config)
+    assert meta.pd_pool is None
+    assert sum(meta.reader_world_sizes) == 128
+    assert meta.enable_colocate_mode
+
+
+@pytest.mark.asyncio
+async def test_pd_shared_awex_updates_both_reader_types(pd_config):
+    """Both pools enter the same transaction with distinct external engine IDs."""
+    from areal.engine.vllm_remote import VLLMBackend
+
+    controller = RolloutController(Mock(), pd_config.rollout, Mock())
+    controller.prefill_workers = [Mock() for _ in range(3)]
+    controller._prefill_rpc = AsyncMock()
+    controller._collective_rpc_async = AsyncMock()
+    meta = WeightUpdateMeta(type="awex", reader_world_sizes=[32] * 5)
+    await controller.update_weights_from_awex(meta, step_id=2)
+    p_meta = controller._prefill_rpc.call_args.kwargs["meta"]
+    d_meta = controller._collective_rpc_async.call_args.kwargs["meta"]
+    p = (
+        VLLMBackend()
+        .build_awex_init_request(p_meta, engine_rank=0, num_engines=3)
+        .payload
+    )
+    d = (
+        VLLMBackend()
+        .build_awex_init_request(d_meta, engine_rank=1, num_engines=2)
+        .payload
+    )
+    assert (p["engine_rank"], d["engine_rank"]) == (0, 4)
+    assert p["num_engines"] == d["num_engines"] == 5
+    assert p["reader_world_sizes"] == d["reader_world_sizes"] == [32] * 5
 
 
 @pytest.mark.parametrize("fault", ["coverage", "sleep", "offload"])
 def test_pd_colocation_rejects_unsafe_memory_layout(pd_config, fault):
     """Reject missing shared devices and missing offload capabilities early."""
     pd_config.scheduler = SimpleNamespace(type="ray")
+    pd_config.rollout.pd.prefill.awex.clear()
+    pd_config.rollout.pd.decode.awex.clear()
     pd_config.enable_offload = fault != "offload"
     pd_config.vllm.enable_sleep_mode = fault != "sleep"
     pd_config.actor.backend = (
@@ -955,7 +988,6 @@ def test_pd_colocated_update_releases_actor_before_waking_kv(already_asleep):
     trainer.eval_rollout = None
     trainer._update_rollout_weights(2)
     assert events == ([] if already_asleep else ["quiesce", "sleep"]) + [
-        ("wake", ["weights"]),
         "actor-onload",
         "prefill",
         "decode",

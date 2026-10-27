@@ -71,6 +71,19 @@ def pool_awex_config(config, role: PoolRole) -> AwexConfig:
 
 
 def pd_weight_update_metas(config) -> list[WeightUpdateMeta]:
+    if config.rollout.scheduling_strategy.type == "colocation":
+        values = asdict(config.awex)
+        device_backend = values.pop("device_backend")
+        values["use_mindspeed"] = values["use_mindspeed"] or device_backend == "npu"
+        meta = WeightUpdateMeta.from_awex(**values)
+        meta.reader_world_sizes = []
+        for role in ("prefill", "decode"):
+            alloc = ModelAllocation.from_str(getattr(config.rollout.pd, role).backend)
+            meta.reader_world_sizes.extend(
+                [alloc.parallel.tp_size * alloc.parallel.pp_size]
+                * alloc.parallel.dp_size
+            )
+        return [meta]
     metas = []
     for role in ("prefill", "decode"):
         values = asdict(pool_awex_config(config, role))
@@ -141,6 +154,8 @@ def validate_pd(config, *, training: bool) -> None:
                 "PD colocation must place rollout on actor, not actor on rollout"
             )
         if rollout.scheduling_strategy.type == "colocation":
+            if rollout.pd.prefill.awex or rollout.pd.decode.awex:
+                raise ValueError("PD colocation uses one shared awex configuration")
             strategy = rollout.scheduling_strategy
             if (
                 config.scheduler.type != "ray"
@@ -172,12 +187,10 @@ def validate_pd(config, *, training: bool) -> None:
                     )
         for role in ("prefill", "decode"):
             awex = pool_awex_config(config, role)
-            transport = (
-                "gloo" if rollout.scheduling_strategy.type == "colocation" else "hccl"
-            )
-            if awex.comm_backend != transport or awex.enable_colocate_mode:
+            colocated = rollout.scheduling_strategy.type == "colocation"
+            if awex.comm_backend != "hccl" or awex.enable_colocate_mode != colocated:
                 raise ValueError(
-                    f"PD Awex requires {transport} transport without per-pool IPC colocation"
+                    "PD Awex requires HCCL; IPC colocation must match device placement"
                 )
         if config.recover.mode != "disabled":
             raise ValueError(

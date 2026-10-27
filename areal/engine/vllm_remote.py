@@ -365,6 +365,10 @@ class VLLMBackend:
             "weights_validation_steps": meta.weights_validation_steps,
             "validate_weights_every_n_steps": meta.validate_weights_every_n_steps,
         }
+        if meta.reader_world_sizes is not None:
+            payload["reader_world_sizes"] = meta.reader_world_sizes
+            payload["engine_rank"] = engine_rank + meta.reader_engine_offset
+            payload["num_engines"] = len(meta.reader_world_sizes)
         if meta.dump_weights_list_for_validation:
             payload["dump_weights_list_for_validation"] = (
                 meta.dump_weights_list_for_validation

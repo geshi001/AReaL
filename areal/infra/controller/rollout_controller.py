@@ -8,7 +8,7 @@ import threading
 import traceback
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from threading import Lock
 from typing import Any
 
@@ -1339,6 +1339,24 @@ class RolloutController:
         kwargs: dict[str, Any] | None = None,
     ):
         if self.config.pd is not None:
+            if meta.reader_world_sizes is not None:
+                await asyncio.gather(
+                    self._prefill_rpc(
+                        "update_weights_from_awex",
+                        meta=meta,
+                        step_id=step_id,
+                        kwargs=kwargs,
+                    ),
+                    self._collective_rpc_async(
+                        "update_weights_from_awex",
+                        meta=replace(
+                            meta, reader_engine_offset=len(self.prefill_workers)
+                        ),
+                        step_id=step_id,
+                        kwargs=kwargs,
+                    ),
+                )
+                return
             rpc = {
                 "prefill": self._prefill_rpc,
                 "decode": self._collective_rpc_async,

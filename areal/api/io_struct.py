@@ -230,6 +230,9 @@ class WeightUpdateMeta:
     meta_server_addr: str | None = None
     # A PD update is one leg of a controller-owned, whole-fleet transaction.
     pd_pool: Literal["prefill", "decode"] | None = None
+    # Explicit heterogeneous reader fleet, ordered P instances then D instances.
+    reader_world_sizes: list[int] | None = None
+    reader_engine_offset: int = 0
     comm_backend: str | None = None
     weights_exchange_ipc_backend: str | None = None
     weights_comm_nccl_group_size: int = 1

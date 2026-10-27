@@ -1291,9 +1291,9 @@ added below
 
 Ascend Mooncake P/D pools for v1 single-controller execution (PP1).
 
-Prefill TP must be a multiple of decode TP. Training currently requires Megatron/Awex
-with one independent meta server per pool. Separation uses HCCL; physical actor
-colocation uses CPU-staged Gloo and vLLM sleep mode.
+Prefill TP must be a multiple of decode TP. Training currently requires Megatron/Awex.
+Separation uses independent meta servers and HCCL; physical actor colocation uses local
+IPC and one P/D reader fleet.
 
 | Parameter   | Type                                               | Default                 | Description |
 | ----------- | -------------------------------------------------- | ----------------------- | ----------- |

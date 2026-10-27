@@ -143,7 +143,10 @@ def prepare_awex_runtime(config: BaseExperimentConfig) -> AwexRuntimeHandle:
     if engine_config.weight_update_mode != "awex":
         return AwexRuntimeHandle()
 
-    if getattr(getattr(config, "rollout", None), "pd", None) is not None:
+    if (
+        getattr(getattr(config, "rollout", None), "pd", None) is not None
+        and config.rollout.scheduling_strategy.type != "colocation"
+    ):
         return _prepare_pd_awex_runtime(config)
 
     awex_cfg: AwexConfig | None = getattr(config, "awex", None)
