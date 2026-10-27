@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from areal.api.alloc_mode import ModelAllocation
-from areal.api.cli_args import AwexConfig, InferenceEngineConfig, vLLMConfig
+from areal.api.cli_args import InferenceEngineConfig, vLLMConfig
 from areal.api.io_struct import WeightUpdateMeta
 from areal.infra.utils.http import arequest_with_retry
 from areal.utils.environ import is_single_controller
@@ -64,24 +64,18 @@ def pool_vllm_config(config, role: PoolRole) -> vLLMConfig:
     return vLLMConfig(**_merge(values, getattr(config.rollout.pd, role).vllm))
 
 
-def pool_awex_config(config, role: PoolRole) -> AwexConfig:
-    return AwexConfig(
-        **_merge(asdict(config.awex), getattr(config.rollout.pd, role).awex)
-    )
-
-
 def pd_weight_update_metas(config) -> list[WeightUpdateMeta]:
-    metas = []
+    values = asdict(config.awex)
+    device_backend = values.pop("device_backend")
+    values["use_mindspeed"] = values["use_mindspeed"] or device_backend == "npu"
+    meta = WeightUpdateMeta.from_awex(**values)
+    meta.reader_world_sizes = []
     for role in ("prefill", "decode"):
-        values = asdict(pool_awex_config(config, role))
-        device_backend = values.pop("device_backend")
-        values["use_mindspeed"] = values["use_mindspeed"] or device_backend == "npu"
-        if values["weights_exchange_ipc_backend"] == "cuda":
-            values["weights_exchange_ipc_backend"] = "cpu"
-        meta = WeightUpdateMeta.from_awex(**values)
-        meta.pd_pool = role
-        metas.append(meta)
-    return metas
+        alloc = ModelAllocation.from_str(getattr(config.rollout.pd, role).backend)
+        meta.reader_world_sizes.extend(
+            [alloc.parallel.tp_size * alloc.parallel.pp_size] * alloc.parallel.dp_size
+        )
+    return [meta]
 
 
 def validate_pd(config, *, training: bool) -> None:
@@ -128,6 +122,8 @@ def validate_pd(config, *, training: bool) -> None:
     if training:
         if config.awex is None:
             raise ValueError("PD training requires a shared awex configuration")
+        if rollout.pd.prefill.awex or rollout.pd.decode.awex:
+            raise ValueError("PD uses one shared awex configuration")
         actor = config.actor
         if (
             actor._version != "v1"
@@ -170,15 +166,14 @@ def validate_pd(config, *, training: bool) -> None:
                         "PD requires AWEX_DESTROY_PG_AFTER_UPDATE=1 "
                         "on actor and rollout workers"
                     )
-        for role in ("prefill", "decode"):
-            awex = pool_awex_config(config, role)
-            transport = (
-                "gloo" if rollout.scheduling_strategy.type == "colocation" else "hccl"
+        colocated = rollout.scheduling_strategy.type == "colocation"
+        if (
+            config.awex.comm_backend != "hccl"
+            or config.awex.enable_colocate_mode != colocated
+        ):
+            raise ValueError(
+                "PD Awex requires HCCL; IPC colocation must match device placement"
             )
-            if awex.comm_backend != transport or awex.enable_colocate_mode:
-                raise ValueError(
-                    f"PD Awex requires {transport} transport without per-pool IPC colocation"
-                )
         if config.recover.mode != "disabled":
             raise ValueError(
                 "PD checkpoint recovery is not yet supported; use recover.mode=disabled"
