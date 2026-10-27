@@ -152,7 +152,9 @@ def _parse_top_logprobs(top: object) -> tuple[list[int], list[float]]:
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
 
-    _sleep_level: int = 1
+    def __init__(self, initial_weight_source: str = "checkpoint"):
+        # Dummy weights are replaced by the actor before the first rollout.
+        self._sleep_level = 2 if initial_weight_source == "actor" else 1
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -467,6 +469,7 @@ class VLLMBackend:
         self, meta: WeightUpdateMeta, engine_rank: int, num_engines: int
     ) -> HttpRequest:
         """Build vLLM Awex init request."""
+        self._sleep_level = 1
         if meta.enable_colocate_mode and not (
             meta.weights_validation_steps > 0 and meta.comm_backend != "file"
         ):
@@ -530,8 +533,8 @@ class VLLMBackend:
         """Get vLLM offload request.
 
         Uses vLLM's /sleep endpoint to release model device memory.
-        Default level is 1. Colocated Awex uses level 2 to discard weights
-        instead of backing them up to CPU, unless validation needs the old weights.
+        Actor-initialized dummy weights use level 2 from the first offload.
+        Colocated Awex also discards weights unless validation needs a backup.
         """
         return HttpRequest(
             endpoint=f"/sleep?level={self._sleep_level}", payload={}, method="POST"
@@ -606,7 +609,9 @@ class RemotevLLMEngine(InferenceEngine):
     def __init__(self, config: InferenceEngineConfig):
         self.config = config
         # Pure composition - create internal engine with vLLM backend
-        self._engine = RemoteInfEngine(config, VLLMBackend())
+        self._engine = RemoteInfEngine(
+            config, VLLMBackend(config.initial_weight_source)
+        )
         # Cumulative spec-decode counters at the previous export, for windowed
         # acceptance-rate deltas.
         self._spec_decode_prev: dict[str, float] = {}
