@@ -174,6 +174,18 @@ class Scheduler(abc.ABC):
         """
         raise NotImplementedError()
 
+    async def async_fork_workers(
+        self,
+        job: Job,
+        command: str | None = None,
+    ) -> list[str]:
+        """Fork workers without blocking when the scheduler supports it.
+
+        Schedulers without an asynchronous implementation retain synchronous
+        startup semantics.
+        """
+        return self.fork_workers(job, command=command)
+
     @abc.abstractmethod
     async def create_engine(
         self,

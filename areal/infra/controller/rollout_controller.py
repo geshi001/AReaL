@@ -382,6 +382,7 @@ class RolloutController:
         """Async implementation of proxy worker initialization."""
         command = "areal.experimental.openai.proxy.proxy_rollout_server"
         replicas = self.config.agent.proxy_replicas_per_worker
+        fork_tasks = []
         for slot in range(replicas):
             role = self._proxy_role if slot == 0 else f"{self._proxy_role}-{slot}"
             self._created_proxy_roles.append(role)
@@ -393,7 +394,14 @@ class RolloutController:
                     type="colocation", target=self._worker_role, fork=True
                 ),
             )
-            worker_ids = self.scheduler.fork_workers(job, command=command)
+            fork_tasks.append(self.scheduler.async_fork_workers(job, command=command))
+
+        # Settle every submitted fork before cleanup can run on any failure.
+        results = await asyncio.gather(*fork_tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for role, worker_ids in zip(self._created_proxy_roles, results, strict=True):
             logger.info(f"Proxy workers forked: {worker_ids}")
             self.proxy_workers.extend(self.scheduler.get_workers(role=role))
         logger.info(f"Proxy workers: {[w.id for w in self.proxy_workers]}")
