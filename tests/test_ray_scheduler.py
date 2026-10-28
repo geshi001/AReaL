@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import gc
 import json
 import shlex
@@ -930,6 +931,44 @@ def test_delete_all_workers_removes_multiple_roles(tmp_path, local_ray_cluster):
     assert scheduler._workers == {}
     assert scheduler._launchers == {}
     assert scheduler._placement_groups == {}
+
+
+@pytest.mark.asyncio
+async def test_async_forks_prepare_roles_on_one_event_loop(tmp_path, monkeypatch):
+    """CPU replica roles reach readiness concurrently without scheduler threads."""
+    scheduler = _scheduler(tmp_path)
+    scheduler._workers["rollout"] = [_worker_info("rollout/0")]
+    scheduler._workers["rollout"][0].launchers = [Mock()]
+    loop = asyncio.get_running_loop()
+    started = set()
+    all_started = asyncio.Event()
+
+    async def create(role, target, groups, specs, command):
+        assert asyncio.get_running_loop() is loop
+        started.add(role)
+        if len(started) == 2:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=2)
+        return [f"{role}/0"]
+
+    monkeypatch.setattr(scheduler, "_create_forked_workers_async", create)
+    roles = ["proxy-a", "proxy-b"]
+    results = await asyncio.gather(
+        *[
+            scheduler.async_fork_workers(
+                Job(
+                    role=role,
+                    replicas=1,
+                    tasks=[SchedulingSpec(gpu=0)],
+                    scheduling_strategy=SchedulingStrategy(
+                        type="colocation", target="rollout"
+                    ),
+                )
+            )
+            for role in roles
+        ]
+    )
+    assert results == [[f"{role}/0"] for role in roles]
 
 
 def test_create_workers_with_non_fork_colocation_reuses_target_workers(tmp_path):

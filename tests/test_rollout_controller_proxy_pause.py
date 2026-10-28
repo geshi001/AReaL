@@ -9,6 +9,13 @@ caches — tokens get attributed to the wrong weight version, and VLM rollouts
 crash outright on a stale multimodal cache reference.
 """
 
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from areal.api.cli_args import AgentConfig, InferenceEngineConfig
 from areal.infra.controller.rollout_controller import RolloutController
 
 
@@ -87,3 +94,39 @@ def test_pause_skips_proxy_rpc_without_proxy_workers():
         "dispatcher.resume",
     ]
     assert not any(call.startswith("proxy.") for call in controller.calls)
+
+
+def test_proxy_partial_startup_cleans_all_created_roles():
+    """Failed startup must not leak earlier CPU forks or the failing role."""
+    config = InferenceEngineConfig(
+        backend="vllm:d1",
+        agent=AgentConfig(agent_cls_path="test.Agent", proxy_replicas_per_worker=3),
+    )
+    scheduler = Mock()
+    finished = set()
+
+    async def fork(job, command):
+        if job.role == "proxy-rollout-1":
+            raise RuntimeError("fork failed")
+        await asyncio.sleep(0.01)
+        finished.add(job.role)
+        return []
+
+    scheduler.async_fork_workers = AsyncMock(side_effect=fork)
+    scheduler.get_workers.return_value = []
+
+    def delete(**kwargs):
+        assert finished == {"proxy-rollout", "proxy-rollout-2"}
+
+    scheduler.delete_workers.side_effect = delete
+    controller = RolloutController(Mock(), config, scheduler)
+    controller._worker_role = "rollout"
+    controller.server_infos = [SimpleNamespace(host="d", port=8000)]
+    with pytest.raises(RuntimeError, match="fork failed"):
+        controller.start_proxy()
+    assert [c.kwargs["role"] for c in scheduler.delete_workers.call_args_list] == [
+        "proxy-rollout",
+        "proxy-rollout-1",
+        "proxy-rollout-2",
+    ]
+    assert not controller._proxy_started and not controller._created_proxy_roles

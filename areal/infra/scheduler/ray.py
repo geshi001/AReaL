@@ -1598,6 +1598,14 @@ class RayScheduler(Scheduler):
         job: Job,
         command: str | None = None,
     ) -> list[str]:
+        """Synchronously fork workers; see :meth:`async_fork_workers`."""
+        return run_async_task(self.async_fork_workers, job, command=command)
+
+    async def async_fork_workers(
+        self,
+        job: Job,
+        command: str | None = None,
+    ) -> list[str]:
         """Fork new worker processes from existing workers.
 
         The forked workers run as child processes of the target Ray workers'
@@ -1753,8 +1761,7 @@ class RayScheduler(Scheduler):
                 )
 
         try:
-            return run_async_task(
-                self._create_forked_workers_async,
+            return await self._create_forked_workers_async(
                 role,
                 target_role,
                 target_worker_groups,
