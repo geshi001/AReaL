@@ -416,20 +416,21 @@ class RolloutController:
         """Async implementation of proxy worker initialization."""
         command = "areal.experimental.openai.proxy.proxy_rollout_server"
         replicas = self.config.agent.proxy_replicas_per_worker
-        for slot in range(replicas):
-            role = self._proxy_role if slot == 0 else f"{self._proxy_role}-{slot}"
-            self._created_proxy_roles.append(role)
-            job = Job(
-                role=role,
-                replicas=len(self.server_infos),
-                tasks=[SchedulingSpec(gpu=0, port_count=2)],
-                scheduling_strategy=SchedulingStrategy(
-                    type="colocation", target=self._worker_role, fork=True
-                ),
-            )
-            worker_ids = self.scheduler.fork_workers(job, command=command)
-            logger.info(f"Proxy workers forked: {worker_ids}")
-            self.proxy_workers.extend(self.scheduler.get_workers(role=role))
+        self._created_proxy_roles.append(self._proxy_role)
+        job = Job(
+            role=self._proxy_role,
+            replicas=len(self.server_infos) * replicas,
+            tasks=[SchedulingSpec(gpu=0, port_count=2)],
+            scheduling_strategy=SchedulingStrategy(
+                type="colocation",
+                target=self._worker_role,
+                fork=True,
+            ),
+        )
+        worker_ids = self.scheduler.fork_workers(job, command=command)
+        logger.info(f"Proxy workers forked: {worker_ids}")
+
+        self.proxy_workers = self.scheduler.get_workers(role=self._proxy_role)
         logger.info(f"Proxy workers: {[w.id for w in self.proxy_workers]}")
 
         engine_class = f"{self.inf_engine.__module__}.{self.inf_engine.__name__}"

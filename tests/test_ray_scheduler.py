@@ -27,7 +27,9 @@ from areal.infra.scheduler.exceptions import (
     WorkerCreationError,
     WorkerNotFoundError,
 )
+from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.scheduler.ray import RayScheduler, RayWorkerInfo
+from areal.infra.scheduler.slurm import SlurmScheduler
 
 
 def _scheduler(tmp_path, n_gpus_per_node: int = 8) -> RayScheduler:
@@ -930,6 +932,82 @@ def test_delete_all_workers_removes_multiple_roles(tmp_path, local_ray_cluster):
     assert scheduler._workers == {}
     assert scheduler._launchers == {}
     assert scheduler._placement_groups == {}
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls", [RayScheduler, LocalScheduler, SlurmScheduler]
+)
+@pytest.mark.parametrize("replicas", [3, 48])
+def test_cpu_fork_maps_all_replicas_in_one_call(scheduler_cls, replicas, monkeypatch):
+    """One fork maps CPU replicas round-robin without changing one-to-one placement."""
+    monkeypatch.setattr(scheduler_cls, "__del__", lambda self: None)
+    scheduler = object.__new__(scheduler_cls)
+    parents = [_worker_info(f"rollout/{i}") for i in range(3)]
+    for parent in parents:
+        parent.launchers = [Mock()]
+    scheduler._workers = {"rollout": parents}
+    specs = [SchedulingSpec(gpu=0)] * replicas
+    scheduler._prepare_worker_specs = Mock(return_value=specs)
+    worker_ids = [f"proxy-rollout/{i}" for i in range(replicas)]
+    scheduler._create_forked_workers_async = AsyncMock(return_value=worker_ids)
+    job = Job(
+        role="proxy-rollout",
+        replicas=replicas,
+        tasks=[SchedulingSpec(gpu=0)],
+        scheduling_strategy=SchedulingStrategy(type="colocation", target="rollout"),
+    )
+
+    assert scheduler.fork_workers(job) == worker_ids
+
+    scheduler._create_forked_workers_async.assert_awaited_once()
+    mapped = scheduler._create_forked_workers_async.await_args.args[2]
+    if scheduler_cls is RayScheduler:
+        assert all(len(group) == 1 for group in mapped)
+        mapped = [group[0] for group in mapped]
+    assert mapped == [parents[i % 3] for i in range(replicas)]
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls", [RayScheduler, LocalScheduler, SlurmScheduler]
+)
+def test_gpu_fork_rejects_more_replicas_than_targets(scheduler_cls, monkeypatch):
+    """CPU fanout must not extend the GPU fork placement rules."""
+    monkeypatch.setattr(scheduler_cls, "__del__", lambda self: None)
+    scheduler = object.__new__(scheduler_cls)
+    scheduler._workers = {"rollout": [_worker_info("rollout/0")]}
+    scheduler._prepare_worker_specs = Mock(return_value=[SchedulingSpec(gpu=1)] * 2)
+    job = Job(
+        role="proxy-rollout",
+        replicas=2,
+        tasks=[SchedulingSpec(gpu=1)],
+        scheduling_strategy=SchedulingStrategy(type="colocation", target="rollout"),
+    )
+
+    with pytest.raises(WorkerCreationError, match="Unsupported fork layout"):
+        scheduler.fork_workers(job)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scheduler_cls", [RayScheduler, LocalScheduler, SlurmScheduler]
+)
+async def test_cpu_fork_cleanup_reaches_repeated_parents(scheduler_cls, monkeypatch):
+    """Cleanup of a partial fanout uses original parent ranks and global child IDs."""
+    monkeypatch.setattr(scheduler_cls, "__del__", lambda self: None)
+    scheduler = object.__new__(scheduler_cls)
+    parents = [_worker_info(f"rollout/{i}") for i in range(3)]
+    scheduler._workers = {"rollout": parents}
+    indices = [1, 35, 47]
+    children = [_worker_info(f"proxy-rollout/{i}") for i in indices]
+    for child, i in zip(children, indices, strict=True):
+        child.fork_parent_index = i % 3
+    scheduler._kill_forked_worker = AsyncMock()
+
+    await scheduler._cleanup_forked_workers_async("proxy-rollout", "rollout", children)
+
+    assert [
+        call.args[2:] for call in scheduler._kill_forked_worker.await_args_list
+    ] == [(i, parents[i % 3]) for i in indices]
 
 
 def test_create_workers_with_non_fork_colocation_reuses_target_workers(tmp_path):
