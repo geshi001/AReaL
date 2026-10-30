@@ -7,12 +7,13 @@ from __future__ import annotations
 import ast
 import dataclasses
 import sys
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from areal.api.alloc_mode import ParallelStrategy
 from areal.api.cli_args import (
@@ -261,6 +262,11 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
     )
     finalized = []
     warning = Mock()
+    freeze_router = is_npu and aux_coeff == 0.0 and fusion and ms_fusion
+    existing_hook = Mock(side_effect=lambda models: models)
+    freeze_hook = Mock(
+        side_effect=lambda models, **kwargs: kwargs["pre_wrap_hook"](models)
+    )
 
     def finalize():
         assert provider.moe_token_dispatcher_type == "alltoall"
@@ -274,6 +280,12 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
 
     def provide_distributed_model(**kwargs):
         assert len(finalized) == 1
+        assert kwargs["pre_wrap_hook"]([]) == []
+        if freeze_router:
+            freeze_hook.assert_called_once_with([], pre_wrap_hook=existing_hook)
+        else:
+            freeze_hook.assert_not_called()
+        existing_hook.assert_called_once_with([])
         return []
 
     provider.finalize = finalize
@@ -283,6 +295,8 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
         "make_mcore_model",
         {
             "dataclasses": dataclasses,
+            "partial": partial,
+            "_freeze_moe_router": freeze_hook,
             "is_npu_available": is_npu,
             "mpu": SimpleNamespace(
                 get_tensor_model_parallel_world_size=lambda: 2,
@@ -313,11 +327,15 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
         hf_config=SimpleNamespace(model_type="test_moe"),
         tf_config=tf_config,
         mcore_config=MegatronEngineConfig(
-            moe_permute_fusion=fusion, moe_token_dispatcher_type="flex"
+            bridge_type="megatron-bridge",
+            freeze_moe_router=freeze_router,
+            moe_permute_fusion=fusion,
+            moe_token_dispatcher_type="flex",
         ),
         bridge=SimpleNamespace(to_megatron_provider=lambda **kw: provider),
         bridge_type="megatron-bridge",
         mindspeed_config=mindspeed_config,
+        pre_wrap_hook=existing_hook,
     )
 
     if is_npu and mindspeed_config is not None:
@@ -334,6 +352,50 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
     else:
         warning.assert_called_once()
         assert "flex" in str(warning.call_args)
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("has_previous_hook", [False, True])
+def test_router_freeze_delegates_unwrapped_chunks_and_preserves_existing_hook(
+    monkeypatch, vlm, has_previous_hook
+):
+    """Delegate freezing to Bridge while preserving model wrappers and hook order."""
+    bridge_utils = ModuleType("megatron.bridge.training.utils.train_utils")
+    bridge_utils.freeze_moe_router = Mock()
+    monkeypatch.setitem(
+        sys.modules, "megatron.bridge.training.utils.train_utils", bridge_utils
+    )
+
+    class GPT(torch.nn.Module):
+        pass
+
+    chunks = [GPT(), GPT()]
+    wrapped = [
+        SimpleNamespace(module=SimpleNamespace(language_model=m)) for m in chunks
+    ]
+    models = wrapped if vlm else chunks
+    unwrap = _load_function(
+        "areal/models/mcore/registry.py", "unwrap_to_gpt_model", {"GPTModel": GPT}
+    )
+    freeze = _load_function(
+        "areal/models/mcore/registry.py",
+        "_freeze_moe_router",
+        {"unwrap_to_gpt_model": unwrap},
+    )
+    previous_hook = Mock(return_value=models) if has_previous_hook else None
+    inputs = [] if has_previous_hook else models
+
+    assert freeze(inputs, pre_wrap_hook=previous_hook) is models
+    if has_previous_hook:
+        previous_hook.assert_called_once_with(inputs)
+    bridge_utils.freeze_moe_router.assert_called_once_with(chunks)
+
+
+def test_router_freeze_rejects_unsupported_bridge():
+    """Do not silently ignore router freezing on a backend without pre-wrap hooks."""
+    assert not MegatronEngineConfig().freeze_moe_router
+    with pytest.raises(ValueError, match="freeze_moe_router requires"):
+        MegatronEngineConfig(bridge_type="mbridge", freeze_moe_router=True)
 
 
 @pytest.mark.parametrize("ep", [1, 4])

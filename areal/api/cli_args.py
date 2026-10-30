@@ -1093,7 +1093,18 @@ class MegatronEngineConfig:
         default=False, metadata={"help": "Freeze the vision projection layer"}
     )
 
+    freeze_moe_router: bool = field(
+        default=False,
+        metadata={
+            "help": "Use Megatron Bridge's helper to freeze MoE router weights, biases, "
+            "and shared-expert gates before DDP and optimizer construction "
+            "(bridge_type=megatron-bridge only)."
+        },
+    )
+
     def __post_init__(self) -> None:
+        if self.freeze_moe_router and self.bridge_type != "megatron-bridge":
+            raise ValueError("freeze_moe_router requires bridge_type=megatron-bridge")
         if self.lm_head_loss_chunk_size < 0:
             raise ValueError(
                 "lm_head_loss_chunk_size must be non-negative, got "
