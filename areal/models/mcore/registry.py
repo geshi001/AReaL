@@ -3,6 +3,7 @@
 import dataclasses
 import types
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -309,6 +310,20 @@ def unwrap_to_gpt_model(model: torch.nn.Module) -> GPTModel:
     ):
         return _model.language_model
     raise TypeError(f"Model could not be unwrapped to GPTModel. Got {type(_model)}")
+
+
+def _freeze_moe_router(
+    models: list[torch.nn.Module],
+    *,
+    pre_wrap_hook: Callable | None = None,
+) -> list[torch.nn.Module]:
+    """Delegate router and shared-expert gate freezing to Megatron Bridge."""
+    from megatron.bridge.training.utils.train_utils import freeze_moe_router
+
+    if pre_wrap_hook is not None:
+        models = pre_wrap_hook(models)
+    freeze_moe_router([unwrap_to_gpt_model(model) for model in models])
+    return models
 
 
 def _replace_actor_output_layers(
@@ -858,6 +873,9 @@ def make_mcore_model(
             from areal.engine.megatron_utils.mtp import prepare_mtp_models_for_ddp
 
             provider.register_pre_wrap_hook(prepare_mtp_models_for_ddp)
+
+        if mcore_config.freeze_moe_router:
+            pre_wrap_hook = partial(_freeze_moe_router, pre_wrap_hook=pre_wrap_hook)
 
         models = provider.provide_distributed_model(
             ddp_config=ddp_config,
