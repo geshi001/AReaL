@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import re
+import time
 import uuid
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from copy import deepcopy
@@ -1282,6 +1283,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                 f"{output_text}"
             )
 
+        proxy_request_finished_at_ns = time.time_ns()
+        response.timing["proxy_request_finished_at_ns"] = proxy_request_finished_at_ns
+
         # If streaming is requested, return an async generator
         if is_streaming:
             # Update cache BEFORE returning the generator to ensure the interaction
@@ -1753,6 +1757,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             ),
             total_tokens=len(engine_resp.input_tokens) + len(engine_resp.output_tokens),
         )
+
+        proxy_request_finished_at_ns = time.time_ns()
+        engine_resp.timing["proxy_request_finished_at_ns"] = proxy_request_finished_at_ns
 
         response = Response(
             id=resp_id,
