@@ -379,18 +379,17 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                         "Please use 'individual' style instead."
                     )
 
-            # Build children mapping to find leaf nodes.
-            has_children = set()
-            for obj in complete_cache.values():
-                if obj.parent is not None:
-                    has_children.add(obj.parent.interaction_id)
-
-            # Return only leaf nodes (nodes without children)
-            return {
-                id: interaction
-                for id, interaction in complete_cache.items()
-                if id not in has_children
-            }
+            interaction = max(
+                reversed(complete_cache.values()),
+                key=lambda interaction: (
+                    interaction.model_response.timing.get(
+                        "proxy_request_finished_at_ns", 0
+                    )
+                    if interaction.model_response is not None
+                    else 0
+                ),
+            )
+            return {interaction.interaction_id: interaction}
         elif style == "individual":
             return dict(**complete_cache)
         else:
