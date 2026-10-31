@@ -98,6 +98,7 @@ class ModelResponse:
     latency: float = float("inf")
     ttft: float = float("inf")  # Time to first token
     itl: list[float] = field(default_factory=list)  # List of inter-token latencies
+    timing: dict[str, Any] = field(default_factory=dict)
 
     # MoE routing (only populated when return_routed_experts=True)
     routed_experts: np.ndarray | None = None

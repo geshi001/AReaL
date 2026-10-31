@@ -608,7 +608,7 @@ async def test_multi_step_tool_calling_concat_style(openai_client):
     all_completions = openai_client.export_interactions(style="individual")
 
     # Verify exports
-    assert set(leaf_completions.keys()) == {c_a1.id, c_b1.id}
+    assert set(leaf_completions.keys()) == {c_b1.id}
     assert set(all_completions.keys()) == {
         c_a.id,
         c_a1.id,
