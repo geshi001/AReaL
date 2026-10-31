@@ -1,12 +1,14 @@
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 from openai.types.responses.response import Response
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai.types.responses.response_output_text import ResponseOutputText
 
 from tests.utils import get_model_path
 
+from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.utils.hf_utils import load_hf_tokenizer
@@ -37,6 +39,7 @@ def mock_interaction(tokenizer):
     ):
         messages = messages or []
         mock_model_response = MagicMock()
+        mock_model_response.timing = {}
 
         # Tokenize prompt messages to get input_tokens
         start, end = messages_delimiter_start, messages_delimiter_end
@@ -209,11 +212,8 @@ def test_export_interactions_concat_style(mock_interaction):
 
     exported = cache.export_interactions(style="concat")
 
-    assert len(exported) == 2
-    assert i3.completion.id in exported
-    assert i4.completion.id in exported
+    assert list(exported) == [i4.completion.id]
     assert exported[i4.completion.id].parent == i2
-    assert exported[i3.completion.id].parent is None  # Branches from root
     assert i2.parent == i1
     assert i1.parent is None
 
@@ -249,9 +249,82 @@ def test_export_interactions_concat_style_output_be_refactored(mock_interaction)
     # The token logic should not match because "think: 123, response: B" is not a prefix of the prompt for i2
     exported = cache.export_interactions(style="concat")
 
-    assert len(exported) == 2  # Both are considered leaves
+    assert list(exported) == [i2.completion.id]
     assert i1.parent is None
     assert i2.parent is None
+
+
+@pytest.mark.parametrize("incomplete_tail", [False, True])
+def test_export_concat_uses_completion_order_and_skips_incomplete(
+    mock_interaction, incomplete_tail
+):
+    """A later-started request must not hide the one that completed last."""
+    cache = InteractionCache()
+    first = mock_interaction("first", messages=[{"role": "user", "content": "A"}])
+    second = mock_interaction("second", messages=[{"role": "user", "content": "B"}])
+    first.model_response.timing["proxy_request_finished_at_ns"] = 200
+    second.model_response.timing["proxy_request_finished_at_ns"] = 100
+    cache["first"] = first
+    cache["second"] = second
+    if incomplete_tail:
+        pending = mock_interaction("pending")
+        pending.output_message_list = None
+        cache["pending"] = pending
+
+    assert cache.export_interactions(style="concat") == {"first": first}
+    assert cache.export_interactions(style="individual") == {
+        "first": first,
+        "second": second,
+    }
+
+
+def test_export_concat_dropped_branch_tokens_are_context_only():
+    """Removing a temporary steps reminder must not train the discarded branch."""
+    cache = InteractionCache()
+
+    def add(id, messages, input_tokens, output_token):
+        interaction = InteractionWithTokenLogpReward(
+            messages=messages,
+            output_message_list=[{"role": "assistant", "content": str(output_token)}],
+            model_response=ModelResponse(
+                input_tokens=input_tokens,
+                output_tokens=[output_token],
+                output_logprobs=[-output_token / 100],
+                output_versions=[0],
+            ),
+            chat_template_type="concat",
+            reward=1.0,
+        )
+        interaction.interaction_id = id
+        cache[id] = interaction
+        return interaction
+
+    root = add("root", [{"role": "user", "content": "task"}], [1], 11)
+    prefix = root.messages + root.output_message_list
+    reminder = {"role": "assistant", "content": "MAXIMUM STEPS REACHED"}
+    discarded = add("discarded", prefix + [reminder], [1, 11, 2], 21)
+    last = add(
+        "last",
+        prefix
+        + discarded.output_message_list
+        + [{"role": "tool", "content": "result"}, reminder],
+        [1, 11, 21, 3, 2],
+        31,
+    )
+
+    exported = cache.export_interactions(style="concat")
+    assert exported == {"last": last}
+    assert last.parent is root
+    tensors = exported["last"].to_tensor_dict()
+    assert tensors["input_ids"].tolist() == [[1, 11, 21, 3, 2, 31]]
+    assert tensors["loss_mask"].tolist() == [[0, 1, 0, 0, 0, 1]]
+    assert tensors["versions"].tolist() == [[-1, 0, -1, -1, -1, 0]]
+    torch.testing.assert_close(
+        tensors["logprobs"],
+        torch.tensor([[0.0, -0.11, 0.0, 0.0, 0.0, -0.31]]),
+        rtol=1e-6,
+        atol=1e-7,
+    )
 
 
 def test_multiple_exports_after_build(mock_interaction):
