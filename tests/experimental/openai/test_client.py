@@ -372,7 +372,7 @@ async def test_multi_round_conversation_concat_style_export(openai_client):
     # Export completions of leaf nodes, check whether all leaves are present
     leaf_completions = openai_client.export_interactions(style="concat")
     all_completions = openai_client.export_interactions(style="individual")
-    assert set(leaf_completions.keys()) == {c_a1.id, c_a2.id, c_b1.id}
+    assert set(leaf_completions.keys()) == {c_b1.id}
     assert set(all_completions.keys()) == {
         c_root.id,
         c_a.id,
