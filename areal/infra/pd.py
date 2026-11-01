@@ -174,10 +174,6 @@ def validate_pd(config, *, training: bool) -> None:
             raise ValueError(
                 "PD Awex requires HCCL; IPC colocation must match device placement"
             )
-        if config.recover.mode != "disabled":
-            raise ValueError(
-                "PD checkpoint recovery is not yet supported; use recover.mode=disabled"
-            )
 
 
 def build_pd_server_args(config) -> dict[str, dict[str, Any]]:
