@@ -497,6 +497,14 @@ class PPOTrainer:
             self.train_dataloader,
             inference_engine=self.rollout,
             weight_update_meta=self.weight_update_meta,
+            weight_update_fn=(
+                self._update_rollout_weights if config.rollout.pd is not None else None
+            ),
+            before_load_fn=(
+                self._offload_rollout
+                if self._pd_weight_update_metas and self._should_offload_rollout
+                else None
+            ),
         )
 
         # After recovery, sync the staleness manager so its capacity formula
