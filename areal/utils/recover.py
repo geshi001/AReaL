@@ -5,6 +5,7 @@ import dataclasses
 import json
 import os
 import pickle
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch.distributed as dist
@@ -279,6 +280,8 @@ class RecoverHandler:
         inference_engine: InferenceEngine | None = None,
         weight_update_meta: WeightUpdateMeta | None = None,
         inference_engine_update_from: str = "default",
+        weight_update_fn: Callable[[int], None] | None = None,
+        before_load_fn: Callable[[], None] | None = None,
     ) -> RecoverInfo | None:
         if self.config.mode in ("disabled", "off"):
             return
@@ -302,34 +305,41 @@ class RecoverHandler:
         logger.info(f"Loading recover info from {recover_info_path}")
         try:
             recover_info: RecoverInfo = RecoverInfo.load(recover_info_path)
-            logger.info(f"Recovering from {recover_info.last_step_info.next()}.")
-            saver.load_state_dict(recover_info.saver_info)
-            self.freq_ctl.load_state_dict(recover_info.checkpoint_info)
-            evaluator.load_state_dict(recover_info.evaluator_info)
-            stats_logger.load_state_dict(recover_info.stats_logger_info)
-            dataloader.load_state_dict(recover_info.dataloader_info)
-
-            for name, engine_ in normalized_engine.items():
-                self._load_checkpoint(engine_, name=name)
-            global_step = recover_info.last_step_info.global_step
-
-            if inference_engine is not None:
-                assert weight_update_meta is not None
-                update_engine = normalized_engine[inference_engine_update_from]
-                recovery_version = global_step + 1
-                versioned_meta = weight_update_meta.with_version(recovery_version)
-                update_engine.connect_engine(inference_engine, versioned_meta)
-                inference_engine.pause()
-                update_engine.update_weights(versioned_meta)
-                inference_engine.resume()
-                update_engine.set_version(recovery_version)
-                inference_engine.set_version(recovery_version)
-            return recover_info
         except (FileNotFoundError, InValidRecoverInfo):
             logger.warning(
                 f"Resume info not found at {recover_info_path}. "
                 f"This should not be a resumed experiment!"
             )
+            return None
+
+        logger.info(f"Recovering from {recover_info.last_step_info.next()}.")
+        saver.load_state_dict(recover_info.saver_info)
+        self.freq_ctl.load_state_dict(recover_info.checkpoint_info)
+        evaluator.load_state_dict(recover_info.evaluator_info)
+        stats_logger.load_state_dict(recover_info.stats_logger_info)
+        dataloader.load_state_dict(recover_info.dataloader_info)
+
+        if before_load_fn is not None:
+            before_load_fn()
+        for name, engine_ in normalized_engine.items():
+            self._load_checkpoint(engine_, name=name)
+        global_step = recover_info.last_step_info.global_step
+
+        if inference_engine is not None:
+            assert weight_update_meta is not None
+            update_engine = normalized_engine[inference_engine_update_from]
+            recovery_version = global_step + 1
+            versioned_meta = weight_update_meta.with_version(recovery_version)
+            inference_engine.pause()
+            if weight_update_fn is None:
+                update_engine.connect_engine(inference_engine, versioned_meta)
+                update_engine.update_weights(versioned_meta)
+            else:
+                weight_update_fn(recovery_version)
+            inference_engine.resume()
+            update_engine.set_version(recovery_version)
+            inference_engine.set_version(recovery_version)
+        return recover_info
 
     def _save_checkpoint(
         self,
