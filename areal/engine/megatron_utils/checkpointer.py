@@ -386,6 +386,9 @@ class MegatronCheckpointManager:
             else:
                 raise NotImplementedError("Please use dist checkpointing!")
 
+            if not with_optimizer:
+                self.optimizer.reload_model_params()
+
         if with_optimizer:
             assert "optimizer" in state_dict, (
                 f"Optimizer state dict not found in {state_dict.keys()}. Please check the checkpoint file {local_path}."
