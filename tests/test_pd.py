@@ -266,6 +266,11 @@ def pd_config(monkeypatch):
     )
 
 
+def test_pd_training_accepts_checkpoint_recovery(pd_config):
+    pd_config.recover.mode = "auto"
+    validate_pd(pd_config, training=True)
+
+
 def test_pd_pool_resolution_preserves_common_config_and_explicit_null(pd_config):
     """P can be eager while D inherits graph mode without mutating defaults."""
     original = copy.deepcopy(pd_config.vllm)

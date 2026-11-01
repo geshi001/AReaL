@@ -6,11 +6,16 @@ from unittest.mock import Mock
 import pytest
 
 from areal.api.cli_args import RecoverConfig
-from areal.api.io_struct import FinetuneSpec, StepInfo
+from areal.api.io_struct import FinetuneSpec, StepInfo, WeightUpdateMeta
 from areal.experimental.training_service.controller.controller import (
     GatewayTrainController,
 )
-from areal.utils.recover import RecoverHandler, check_if_auto_recover, check_if_recover
+from areal.utils.recover import (
+    RecoverHandler,
+    RecoverInfo,
+    check_if_auto_recover,
+    check_if_recover,
+)
 
 
 class TestRecoverConfig:
@@ -175,6 +180,76 @@ class TestModeEquivalence:
 
 
 class TestRecoverHandler:
+    @pytest.mark.parametrize("failure", [None, "update", "checkpoint"])
+    def test_load_delegates_weight_refresh_and_keeps_failed_fleet_paused(
+        self, tmp_path, monkeypatch, failure
+    ):
+        """Restored weights use the caller's pool transaction, never base metadata."""
+        handler = self._make_handler(str(tmp_path), "auto")
+        handler.freq_ctl = Mock()
+        info = RecoverInfo(
+            last_step_info=StepInfo(
+                global_step=5, epoch=0, epoch_step=5, steps_per_epoch=10
+            ),
+            saver_info={},
+            evaluator_info={},
+            stats_logger_info={},
+            dataloader_info={},
+            checkpoint_info={},
+        )
+        monkeypatch.setattr(RecoverInfo, "load", lambda _: info)
+        prepare = Mock()
+
+        def restore(*args, **kwargs):
+            prepare.assert_called_once()
+            if failure == "checkpoint":
+                raise FileNotFoundError("DCP missing")
+
+        handler._load_checkpoint = Mock(side_effect=restore)
+        actor, rollout = Mock(), Mock()
+
+        def refresh(version):
+            rollout.pause.assert_called_once()
+            actor.set_version.assert_not_called()
+            handler._load_checkpoint.assert_called_once_with(actor, name="default")
+            if failure == "update":
+                raise RuntimeError("PD update failed")
+
+        update = Mock(side_effect=refresh)
+
+        def load():
+            return handler.load(
+                actor,
+                Mock(),
+                Mock(),
+                Mock(),
+                Mock(),
+                inference_engine=rollout,
+                weight_update_meta=WeightUpdateMeta(type="awex"),
+                weight_update_fn=update,
+                before_load_fn=prepare,
+            )
+
+        if failure == "checkpoint":
+            with pytest.raises(FileNotFoundError, match="DCP missing"):
+                load()
+            update.assert_not_called()
+            rollout.resume.assert_not_called()
+        elif failure == "update":
+            with pytest.raises(RuntimeError, match="PD update failed"):
+                load()
+            rollout.resume.assert_not_called()
+            rollout.set_version.assert_not_called()
+        else:
+            assert load() is info
+            actor.set_version.assert_called_once_with(6)
+            rollout.resume.assert_called_once()
+            rollout.set_version.assert_called_once_with(6)
+        if failure != "checkpoint":
+            update.assert_called_once_with(6)
+        actor.connect_engine.assert_not_called()
+        actor.update_weights.assert_not_called()
+
     @staticmethod
     def _make_handler(tmpdir: str, mode: str) -> RecoverHandler:
         config = RecoverConfig(
