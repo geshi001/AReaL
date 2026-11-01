@@ -1458,6 +1458,15 @@ class MegatronEngine(TrainEngine):
         Reentrant: nested calls increment depth; only the outermost
         call performs actual onload/offload transitions.
         """
+        released_tags = list(self.released_tags)
+        if released_tags:
+            self.resume_memory_occupation(released_tags)
+            try:
+                yield
+            finally:
+                self.release_memory_occupation(released_tags)
+            return
+
         if not self.is_offload:
             yield
             return
