@@ -1249,40 +1249,41 @@ def main():
         raise ValueError("Invalid worker index. Not found from SLURM environ or args.")
     worker_id = f"{worker_role}/{worker_index}"
 
-    # Determine port
-    _server_port = args.port if args.port != 0 else find_free_ports(1)[0]
+    config = uvicorn.Config(
+        app,
+        host=_server_host,
+        port=args.port,
+        log_level="warning",
+        timeout_keep_alive=300,
+        access_log=False,
+    )
+    sock = config.bind_socket()
+    sock.listen(config.backlog)
+    _server_port = sock.getsockname()[1]
     _allocated_ports.add(_server_port)
 
-    # Configure name_resolve and register this server
-    name_resolve.reconfigure(
-        NameResolveConfig(
-            type=args.name_resolve_type,
-            nfs_record_root=args.nfs_record_root,
-            etcd3_addr=args.etcd3_addr,
-        )
-    )
-    key = names.worker_discovery(
-        args.experiment_name, args.trial_name, args.role, worker_index
-    )
-    name_resolve.add(key, f"{_server_host}:{_server_port}", replace=True)
-
-    logger.info(
-        f"Starting proxy rollout server on {_server_host}:{_server_port} for worker {worker_id}"
-    )
-
     try:
-        # Run uvicorn directly (blocking)
-        uvicorn.run(
-            app,
-            host=_server_host,
-            port=_server_port,
-            log_level="warning",
-            timeout_keep_alive=300,
-            access_log=False,
+        name_resolve.reconfigure(
+            NameResolveConfig(
+                type=args.name_resolve_type,
+                nfs_record_root=args.nfs_record_root,
+                etcd3_addr=args.etcd3_addr,
+            )
         )
+        key = names.worker_discovery(
+            args.experiment_name, args.trial_name, args.role, worker_index
+        )
+        name_resolve.add(key, f"{_server_host}:{_server_port}", replace=True)
+
+        logger.info(
+            f"Starting proxy rollout server on {_server_host}:{_server_port} for worker {worker_id}"
+        )
+
+        uvicorn.Server(config).run(sockets=[sock])
     except KeyboardInterrupt:
         logger.info("Shutting down proxy rollout server")
     finally:
+        sock.close()
         cleanup_engine()
         logger.info("Proxy rollout server stopped.")
 
