@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import socket
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -70,6 +73,67 @@ async def test_session_generation_defaults_respect_explicit_limits(
         32 if explicit_limit == "max_completion_tokens" else None,
         0.6,
     )
+
+
+@pytest.mark.parametrize("fail_serving", [False, True])
+def test_main_reserves_listener_before_name_resolve(monkeypatch, fail_serving):
+    """Ray initialization cannot take the HTTP socket; shutdown releases it."""
+    args = SimpleNamespace(
+        host="127.0.0.1",
+        port=0,
+        experiment_name="proxy-port-test",
+        trial_name="trial",
+        role="proxy-rollout",
+        worker_index=0,
+        name_resolve_type="ray",
+        nfs_record_root="unused",
+        etcd3_addr="unused",
+    )
+    monkeypatch.delenv("SLURM_PROCID", raising=False)
+    monkeypatch.setattr(
+        srv.argparse.ArgumentParser, "parse_known_args", lambda self: (args, [])
+    )
+    monkeypatch.setattr(srv, "_allocated_ports", set())
+    events = []
+    bound_sockets = []
+
+    def reconfigure(config):
+        with socket.socket() as other:
+            with pytest.raises(OSError) as exc:
+                other.bind((args.host, srv._server_port))
+        assert exc.value.errno == errno.EADDRINUSE
+        events.append("resolve")
+
+    def register(key, address, replace):
+        assert address == f"{args.host}:{srv._server_port}"
+        assert replace
+        events.append("register")
+
+    def serve(*, sockets):
+        bound_sockets.extend(sockets)
+        assert sockets[0].getsockname()[1] == srv._server_port
+        assert sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        events.append("serve")
+        if fail_serving:
+            raise RuntimeError("serve failed")
+
+    server = MagicMock()
+    server.run.side_effect = serve
+    monkeypatch.setattr(srv.uvicorn, "Server", lambda config: server)
+    monkeypatch.setattr(srv.name_resolve, "reconfigure", reconfigure)
+    monkeypatch.setattr(srv.name_resolve, "add", register)
+    cleanup = MagicMock()
+    monkeypatch.setattr(srv, "cleanup_engine", cleanup)
+
+    if fail_serving:
+        with pytest.raises(RuntimeError, match="serve failed"):
+            srv.main()
+    else:
+        srv.main()
+
+    assert events == ["resolve", "register", "serve"]
+    assert bound_sockets[0].fileno() == -1
+    cleanup.assert_called_once_with()
 
 
 @pytest.fixture(autouse=True)

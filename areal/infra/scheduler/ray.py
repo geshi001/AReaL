@@ -1208,23 +1208,28 @@ class RayScheduler(Scheduler):
     @staticmethod
     async def _wait_for_fork_ready(
         session: aiohttp.ClientSession,
-        host: str,
-        port: int,
+        discovery_key: str,
         timeout: float = 720,
-    ) -> bool:
-        url = f"http://{format_hostport(host, port)}/health"
+    ) -> tuple[str, int] | None:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
+                addr = await asyncio.to_thread(name_resolve.get, discovery_key)
+                host, port = split_hostport(addr)
+                url = f"http://{format_hostport(host, port)}/health"
                 async with session.get(
                     url, timeout=aiohttp.ClientTimeout(total=2)
                 ) as resp:
                     if resp.status == 200:
-                        return True
-            except (TimeoutError, aiohttp.ClientError):
+                        return host, port
+            except (
+                name_resolve.NameEntryNotFoundError,
+                TimeoutError,
+                aiohttp.ClientError,
+            ):
                 pass
             await asyncio.sleep(0.5)
-        return False
+        return None
 
     async def _fork_single_worker(
         self,
@@ -1248,24 +1253,15 @@ class RayScheduler(Scheduler):
         """
         worker_id = f"{role}/{idx}"
         guard_url = f"http://{format_hostport(target_wi.worker.ip, int(target_wi.worker.worker_ports[0]))}"
+        discovery_key = names.worker_discovery(
+            self.experiment_name, self.trial_name, role, idx
+        )
+        try:
+            await asyncio.to_thread(name_resolve.delete, discovery_key)
+        except name_resolve.NameEntryNotFoundError:
+            pass
 
         try:
-            # 1. Allocate a port on the target guard
-            async with session.post(
-                f"{guard_url}/alloc_ports",
-                json={"count": 1},
-            ) as alloc_resp:
-                if alloc_resp.status != 200:
-                    error_text = await alloc_resp.text()
-                    raise WorkerCreationError(
-                        role,
-                        f"Port allocation failed for worker {idx}",
-                        f"HTTP {alloc_resp.status}: {error_text}",
-                    )
-                alloc_data = await alloc_resp.json()
-                forked_host = alloc_data["host"]
-                forked_port = alloc_data["ports"][0]
-
             # 2. Build the full raw command
             module_path = command or "areal.infra.rpc.rpc_server"
             raw_cmd = [
@@ -1275,7 +1271,7 @@ class RayScheduler(Scheduler):
                 "--host",
                 "0.0.0.0",
                 "--port",
-                str(forked_port),
+                "0",
                 "--experiment-name",
                 str(self.experiment_name),
                 "--trial-name",
@@ -1333,7 +1329,8 @@ class RayScheduler(Scheduler):
                 forked_pid = result.get("pid")
 
             # 4. Wait for the forked worker to become ready
-            if not await self._wait_for_fork_ready(session, forked_host, forked_port):
+            address = await self._wait_for_fork_ready(session, discovery_key)
+            if address is None:
                 try:
                     async with session.post(
                         f"{guard_url}/kill_forked_worker",
@@ -1345,8 +1342,9 @@ class RayScheduler(Scheduler):
                 raise WorkerCreationError(
                     role,
                     f"Forked worker {idx} failed to become ready",
-                    f"Readiness timeout at {forked_host}:{forked_port}",
+                    f"Readiness timeout for {discovery_key}",
                 )
+            forked_host, forked_port = address
 
             logger.info(
                 f"Forked worker {worker_id} created at {forked_host}:{forked_port} "
