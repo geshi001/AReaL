@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, Mock
 import psutil
 import pytest
 import ray
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import areal.infra.scheduler.ray as ray_scheduler
@@ -71,6 +73,81 @@ def _worker_info(worker_id: str, role: str = "actor") -> RayWorkerInfo:
         launchers=[],
         spec=SchedulingSpec(cpu=1, gpu=1, mem=1),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role, command",
+    [
+        ("proxy-rollout", "areal.experimental.openai.proxy.proxy_rollout_server"),
+        ("proxy-eval", "areal.experimental.openai.proxy.proxy_rollout_server"),
+        ("actor", "areal.infra.rpc.rpc_server"),
+    ],
+)
+async def test_fork_discovers_bound_port_without_parent_reservation(
+    tmp_path, monkeypatch, role, command
+):
+    """Proxy forks use their bound endpoint and discard stale discovery records."""
+    scheduler = _scheduler(tmp_path)
+    repository = ray_scheduler.name_resolve.MemoryNameRecordRepository()
+    key = ray_scheduler.names.worker_discovery(
+        scheduler.experiment_name, scheduler.trial_name, role, 0
+    )
+    repository.add(key, "127.0.0.1:1")
+    missing = True
+
+    def discover(key):
+        nonlocal missing
+        if missing:
+            missing = False
+            raise ray_scheduler.name_resolve.NameEntryNotFoundError(key)
+        return repository.get(key)
+
+    monkeypatch.setattr(ray_scheduler.name_resolve, "get", discover)
+    monkeypatch.setattr(ray_scheduler.name_resolve, "delete", repository.delete)
+    child = web.Application()
+
+    async def healthy(request):
+        return web.json_response({"status": "ok"})
+
+    async def allocate(request):
+        assert await request.json() == {"count": 1}
+        return web.json_response({"ports": [60001]})
+
+    child.router.add_get("/health", healthy)
+    child.router.add_post("/alloc_ports", allocate)
+    guard = web.Application()
+
+    async with TestServer(child) as child_server:
+
+        async def fork(request):
+            payload = await request.json()
+            cmd = payload["raw_cmd"]
+            assert cmd[cmd.index("--port") + 1] == "0"
+            with pytest.raises(ray_scheduler.name_resolve.NameEntryNotFoundError):
+                repository.get(key)
+            repository.add(key, f"127.0.0.1:{child_server.port}")
+            return web.json_response({"status": "success", "pid": 123})
+
+        guard.router.add_post("/fork", fork)
+        async with TestServer(guard) as guard_server, ClientSession() as session:
+            parent = _worker_info("rollout/0", role="rollout")
+            parent.worker.worker_ports = [str(guard_server.port)]
+            worker = await scheduler._fork_single_worker(
+                session,
+                role,
+                0,
+                parent,
+                "rollout",
+                SchedulingSpec(gpu=0, port_count=2),
+                [],
+                [],
+                [],
+                command,
+            )
+
+        assert worker.worker.ip == "127.0.0.1"
+        assert worker.worker.worker_ports == [str(child_server.port), "60001"]
 
 
 def _sleep_cmd(seconds: int = 60) -> str:
