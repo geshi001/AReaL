@@ -84,6 +84,44 @@ class VLLMWorkerExtension:
             logger.info("Finalized native MoE weight reload")
         return True, "Success"
 
+    def areal_release_unused_memory(self):
+        current_platform.set_device(self.device)
+        current_platform.clear_memory()
+
+    def areal_restore_memory_budget(self):
+        if hasattr(self, "_areal_memory_fraction"):
+            torch.npu.set_per_process_memory_fraction(
+                self._areal_memory_fraction, self.device
+            )
+
+    def areal_prepare_generation(self):
+        if (
+            current_platform.device_type != "npu"
+            or not self.vllm_config.additional_config.get(
+                "enable_sleep_mode_extra_cleanup", False
+            )
+        ):
+            return
+        current_platform.set_device(self.device)
+        current_platform.clear_memory()
+        # Sleep destroys HCCL groups; allocate lazy MC2 buffers before
+        # real prefill forwards rebuild their large allocator caches.
+        with set_current_vllm_config(self.vllm_config):
+            self.execute_dummy_batch()
+        current_platform.clear_memory()
+        if not hasattr(self, "_areal_memory_fraction"):
+            self._areal_memory_fraction = torch.npu.get_per_process_memory_fraction(
+                self.device
+            )
+        free, total = torch.npu.mem_get_info(self.device)
+        reserved = torch.npu.memory_reserved(self.device)
+        # Account for colocated actors and native allocations so Torch cache
+        # cannot consume the configured headroom for lazy HIXL connections.
+        fraction = self._areal_memory_fraction - (total - free - reserved) / total
+        torch.npu.set_per_process_memory_fraction(
+            min(self._areal_memory_fraction, fraction), self.device
+        )
+
     def areal_update_weights(self, model_path):
         logger.info("Start update weights, %s", model_path)
         try:
