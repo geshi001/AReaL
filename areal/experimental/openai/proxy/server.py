@@ -145,6 +145,7 @@ class SessionData:
             session_id=session_id,
             prefix_matcher=prefix_matcher,
             session_started_at_ns=self._started_at_ns,
+            session_uid=f"{session_id}/{self.start_request_id}",
         )
         self._completed_event = threading.Event()
         self._start_time = time.monotonic()
