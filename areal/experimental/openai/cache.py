@@ -47,11 +47,13 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         | Callable[[list[dict], list[dict]], bool]
         | None = None,
         session_started_at_ns: int | None = None,
+        session_uid: str | None = None,
         **kwargs,
     ):
         self._lock = threading.Lock()
         self._match_fail_count = 0
         self._session_id = session_id
+        self.session_uid = session_uid
         self.session_started_at_ns = session_started_at_ns or time.time_ns()
         self.session_finished_at_ns: int | None = None
         self._prefix_matcher: Callable[[list[dict], list[dict]], bool] = (
@@ -77,6 +79,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             session_id=self._session_id,
             prefix_matcher=self._prefix_matcher,
             session_started_at_ns=self.session_started_at_ns,
+            session_uid=self.session_uid,
         )
         new.session_finished_at_ns = self.session_finished_at_ns
         memo[id(self)] = new
@@ -232,6 +235,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         )
         child_msgs = value.messages
         value.session_started_at_ns = self.session_started_at_ns
+        value.session_uid = self.session_uid
         finished_timestamps = [
             interaction.model_response.timing.get("proxy_request_finished_at_ns")
             for interaction in self.values()
@@ -307,6 +311,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             session_id=self._session_id,
             prefix_matcher=self._prefix_matcher,
             session_started_at_ns=self.session_started_at_ns,
+            session_uid=self.session_uid,
         )
         view.session_finished_at_ns = self.session_finished_at_ns
         with self._lock:
@@ -457,6 +462,14 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             )
             interaction.session_started_at_ns = self.session_started_at_ns
             interaction.session_finished_at_ns = self.session_finished_at_ns
+            kept_ids = {
+                record["interaction_id"] for record in interaction.request_timing_path()
+            }
+            interaction.discarded_request_timings = [
+                record
+                for key, item in complete_cache.items()
+                if key not in kept_ids and (record := item.request_timing_record())
+            ]
             return {interaction.interaction_id: interaction}
         elif style == "individual":
             exported = dict(**complete_cache)

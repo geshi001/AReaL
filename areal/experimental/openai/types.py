@@ -81,6 +81,8 @@ class InteractionWithTokenLogpReward:
     previous_response_finished_at_ns: int | None = None
     session_started_at_ns: int | None = None
     session_finished_at_ns: int | None = None
+    session_uid: str | None = None
+    discarded_request_timings: list[dict[str, Any]] = field(default_factory=list)
 
     # score_centering_top_k from the engine config; caps k_dim in to_tensor_dict().  0 = SC off.
     score_centering_top_k: int = 0
@@ -253,9 +255,12 @@ class InteractionWithTokenLogpReward:
     def session_timing_record(self) -> dict[str, Any]:
         """Return session bounds and the post-generation tail duration."""
         record: dict[str, Any] = {
+            "session_uid": self.session_uid,
             "session_started_at_ns": self.session_started_at_ns,
             "session_finished_at_ns": self.session_finished_at_ns,
         }
+        if self.discarded_request_timings:
+            record["discarded_request_timings"] = self.discarded_request_timings
         if (
             self.session_started_at_ns is not None
             and self.session_finished_at_ns is not None

@@ -66,6 +66,7 @@ def _make_request() -> ModelRequest:
 async def test_agenerate_r3_resubmit_drops_duplicate_prefix(monkeypatch):
     """Abort/resubmit keeps one routing row sequence instead of duplicating prefix."""
     calls: list[dict[str, Any]] = []
+    engine = _make_engine()
     first_routing = np.arange(1, 1 + 4 * 4, dtype=np.int32).reshape(4, 4)
     second_routing = np.concatenate(
         [
@@ -82,6 +83,7 @@ async def test_agenerate_r3_resubmit_drops_duplicate_prefix(monkeypatch):
         payload = kwargs["payload"]
         calls.append(dict(payload))
         if len(calls) == 1:
+            engine.set_version(1)
             return _make_sglang_response(
                 [(-0.5, 100), (-0.3, 101)],
                 "abort",
@@ -104,13 +106,18 @@ async def test_agenerate_r3_resubmit_drops_duplicate_prefix(monkeypatch):
     )
     monkeypatch.setattr(remote_inf_engine, "arequest_with_retry", mock_request)
 
-    resp = await _make_engine().agenerate(_make_request())
+    resp = await engine.agenerate(_make_request())
 
     assert calls[0]["return_routed_experts"] is True
     assert calls[1]["return_routed_experts"] is True
     assert calls[1]["input_ids"] == [1, 2, 3, 100, 101]
     assert resp.input_tokens == [1, 2, 3]
     assert resp.output_tokens == [100, 101, 200]
+    assert [r["policy_version"] for r in resp.timing["vllm_requests"]] == [0, 1]
+    assert [r["finish_reason"] for r in resp.timing["vllm_requests"]] == [
+        "abort",
+        "stop",
+    ]
     np.testing.assert_array_equal(resp.routed_experts, second_routing)
 
 
