@@ -8,11 +8,12 @@ prompt that ran. Media travels beside those ids as ``content_parts`` rather
 than as messages, so the server never re-renders the conversation.
 """
 
+import asyncio
 import base64
 from io import BytesIO
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import numpy as np
 import pytest
@@ -153,21 +154,66 @@ async def test_pd_quiesce_aborts_then_waits_for_all_kv_exports(monkeypatch):
     interrupt = AsyncMock(side_effect=interrupt_request)
     monkeypatch.setattr(server, "_interrupt_pd_requests", interrupt)
 
+    async def reclaim(method):
+        assert not server._generation_run_event.is_set()
+        if method == "areal_release_unused_memory":
+            assert server._pd_active_requests == 1
+            interrupt.assert_not_awaited()
+            reset.assert_not_awaited()
+        else:
+            assert method == "areal_restore_memory_budget"
+            llm.pause_generation.assert_awaited_once()
+            llm.reset_mm_cache.assert_awaited_once()
+
     async def pause(**kwargs):
         assert reset.await_count == 2
 
     llm = SimpleNamespace(
-        pause_generation=AsyncMock(side_effect=pause), reset_mm_cache=AsyncMock()
+        collective_rpc=AsyncMock(side_effect=reclaim),
+        pause_generation=AsyncMock(side_effect=pause),
+        reset_mm_cache=AsyncMock(),
     )
     request = SimpleNamespace(
         json=AsyncMock(return_value={"timeout": 2}),
         app=SimpleNamespace(state=SimpleNamespace(engine_client=llm)),
     )
     assert await server.areal_pd_quiesce(request) == {"quiescent": True}
+    assert llm.collective_rpc.await_args_list == [
+        call("areal_release_unused_memory"),
+        call("areal_restore_memory_budget"),
+    ]
     interrupt.assert_awaited_once_with(llm)
     llm.pause_generation.assert_awaited_once()
     assert not server._generation_run_event.is_set()
     server._generation_run_event.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pd", [False, True])
+async def test_pause_restores_pd_budget_before_weight_refresh(monkeypatch, pd):
+    """Generation-only limits must not constrain Awex's temporary tensors."""
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    monkeypatch.setattr(server, "_generation_run_event", asyncio.Event())
+    server._generation_run_event.set()
+
+    async def restore(method):
+        assert method == "areal_restore_memory_budget"
+        assert not server._generation_run_event.is_set()
+        llm.pause_generation.assert_awaited_once()
+        llm.reset_mm_cache.assert_awaited_once()
+
+    llm = SimpleNamespace(
+        vllm_config=SimpleNamespace(kv_transfer_config={} if pd else None),
+        collective_rpc=AsyncMock(side_effect=restore),
+        pause_generation=AsyncMock(),
+        reset_mm_cache=AsyncMock(),
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(engine_client=llm))
+    )
+    await server.areal_pause_generation(request)
+    assert llm.collective_rpc.await_count == int(pd)
 
 
 def _image_b64() -> str:
@@ -178,6 +224,52 @@ def _image_b64() -> str:
 
 IMAGE_PAD = 151655
 VIDEO_PAD = 151656
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pd,warmup_fails,already_running",
+    [
+        (True, False, False),
+        (False, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
+async def test_resume_prepares_pd_workers_before_admitting_requests(
+    monkeypatch, pd, warmup_fails, already_running
+):
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    monkeypatch.setattr(server, "_generation_run_event", asyncio.Event())
+    if already_running:
+        server._generation_run_event.set()
+
+    async def prepare(method):
+        assert method == "areal_prepare_generation"
+        assert not server._generation_run_event.is_set()
+        llm.resume_generation.assert_not_awaited()
+        if warmup_fails:
+            raise RuntimeError("warmup failed")
+
+    llm = SimpleNamespace(
+        vllm_config=SimpleNamespace(kv_transfer_config={} if pd else None),
+        collective_rpc=AsyncMock(side_effect=prepare),
+        resume_generation=AsyncMock(),
+    )
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(engine_client=llm))
+    )
+    if warmup_fails:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            await server.areal_continue_generation(request)
+        llm.resume_generation.assert_not_awaited()
+        assert not server._generation_run_event.is_set()
+    else:
+        await server.areal_continue_generation(request)
+        llm.resume_generation.assert_awaited_once()
+        assert server._generation_run_event.is_set()
+    assert llm.collective_rpc.await_count == int(pd and not already_running)
 
 
 def test_vllm_server_args_enable_routed_expert_capture():
