@@ -134,6 +134,7 @@ async def areal_pd_quiesce(raw_request: Request):
     llm = raw_request.app.state.engine_client
     try:
         async with asyncio.timeout(timeout):
+            await llm.collective_rpc("areal_release_unused_memory")
             while _pd_active_requests:
                 # A request can be registered after the first abort snapshot.
                 await _interrupt_pd_requests(llm)
@@ -142,6 +143,7 @@ async def areal_pd_quiesce(raw_request: Request):
                 await asyncio.sleep(0.5)
             await llm.pause_generation(mode="abort", clear_cache=True)
             await llm.reset_mm_cache()
+            await llm.collective_rpc("areal_restore_memory_budget")
     except TimeoutError as exc:
         # Remain closed; caller must not update or resume a mixed-version fleet.
         raise HTTPException(
@@ -461,6 +463,8 @@ async def areal_pause_generation(raw_request: Request):
     _generation_run_event.clear()
     await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
+    if llm.vllm_config.kv_transfer_config is not None:
+        await llm.collective_rpc("areal_restore_memory_budget")
 
     return to_json_response(True, "Generation paused and all requests aborted")
 
@@ -470,6 +474,11 @@ async def areal_continue_generation(raw_request: Request):
     logger.info("API server starts areal_continue_generation")
     llm = raw_request.app.state.engine_client
     await llm.collective_rpc("areal_finish_weight_update")
+    if (
+        not _generation_run_event.is_set()
+        and llm.vllm_config.kv_transfer_config is not None
+    ):
+        await llm.collective_rpc("areal_prepare_generation")
     await llm.resume_generation()
     _generation_run_event.set()
     return to_json_response(True, "Generation continued")
