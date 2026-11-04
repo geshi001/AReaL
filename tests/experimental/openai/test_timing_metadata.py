@@ -112,6 +112,8 @@ def test_request_metrics_survive_trajectory_diagnostic_export():
         request_finished_at_ns=300_000_000,
     )
     request_metrics = {
+        "policy_version": 3,
+        "finish_reason": "abort",
         "vllm_request_id": "generate-request-1",
         "server_addr": "127.0.0.1:8000",
         "client_http_started_at_ns": 210_000_000,
@@ -146,3 +148,88 @@ def test_request_metrics_survive_trajectory_diagnostic_export():
     exported = json.loads(json.dumps(tensor_dict["request_timings"][0]))
 
     assert exported[0]["vllm_requests"] == [request_metrics]
+
+
+def test_concat_session_diagnostics_keep_discarded_branch_without_training_it():
+    """Export all completed request diagnostics while training only the last chain."""
+    from areal.experimental.openai.proxy.server import (
+        SessionData,
+        StartSessionRequest,
+        deserialize_interactions,
+        serialize_interactions,
+    )
+
+    session = SessionData(
+        "task-0",
+        start_request=StartSessionRequest(task_id="task", request_id="start-a"),
+    )
+    messages = [{"role": "user", "content": "fix it"}]
+    output = {"role": "assistant", "content": "call tool"}
+    parent = _interaction(
+        "parent",
+        messages,
+        output,
+        request_started_at_ns=200_000_000,
+        request_finished_at_ns=300_000_000,
+    )
+    session.completions["parent"] = parent
+    discarded = _interaction(
+        "discarded",
+        [*messages, output, {"role": "tool", "content": "branch A"}],
+        {"role": "assistant", "content": "discard me"},
+        request_started_at_ns=400_000_000,
+        request_finished_at_ns=500_000_000,
+    )
+    discarded.model_response.input_tokens = [1, 2, 3, 4]
+    discarded.model_response.output_tokens = [5]
+    discarded.model_response.timing["vllm_requests"] = [
+        {
+            "pd_segment_id": "discarded-segment",
+            "policy_version": 3,
+            "finish_reason": "stop",
+        }
+    ]
+    session.completions["discarded"] = discarded
+    kept = _interaction(
+        "kept",
+        [*messages, output, {"role": "tool", "content": "branch B"}],
+        {"role": "assistant", "content": "keep me"},
+        request_started_at_ns=600_000_000,
+        request_finished_at_ns=700_000_000,
+    )
+    kept.model_response.input_tokens = [1, 2, 3, 6]
+    kept.model_response.output_tokens = [7]
+    kept.reward = 1.0
+    session.completions["kept"] = kept
+    incomplete = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "pending"}]
+    )
+    session.completions["pending"] = incomplete
+
+    assert session.completions.completed_view().session_uid == "task-0/start-a"
+    exported = session.export_interactions(discount=1.0, style="concat")
+    restored = deserialize_interactions(serialize_interactions(exported))
+    data = restored["kept"].to_tensor_dict()
+
+    assert list(exported) == ["kept"]
+    assert data["input_ids"].tolist() == [[1, 2, 3, 6, 7]]
+    assert data["loss_mask"].tolist() == [[0, 0, 1, 0, 1]]
+    assert [r["interaction_id"] for r in data["request_timings"][0]] == [
+        "parent",
+        "kept",
+    ]
+    timing = data["session_timings"][0]
+    assert timing["session_uid"] == "task-0/start-a"
+    other_session = SessionData(
+        "task-0",
+        start_request=StartSessionRequest(task_id="task", request_id="start-b"),
+    )
+    assert timing["session_uid"] != other_session.completions.session_uid
+    assert [r["interaction_id"] for r in timing["discarded_request_timings"]] == [
+        "discarded"
+    ]
+    assert timing["discarded_request_timings"][0]["parent_interaction_id"] == "parent"
+    assert (
+        timing["discarded_request_timings"][0]["vllm_requests"]
+        == discarded.model_response.timing["vllm_requests"]
+    )
