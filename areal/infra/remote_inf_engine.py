@@ -1261,6 +1261,8 @@ class RemoteInfEngine(InferenceEngine):
             request_timing = dict(gen_result.timing)
             request_timing.update(
                 {
+                    "policy_version": request_version,
+                    "finish_reason": stop_reason,
                     "server_addr": server_addr,
                     "client_http_started_at_ns": http_started_at_ns,
                     "client_http_finished_at_ns": http_finished_at_ns,
