@@ -277,7 +277,12 @@ class TestStartSessionIdempotency:
     ):
         """Concurrent replays succeed even after the only grant is consumed."""
         monkeypatch.setattr(srv, "_capacity", 1)
-        body = {"task_id": "group", "request_id": "same-start", "api_key": api_key}
+        body = {
+            "task_id": "group",
+            "request_id": "same-start",
+            "api_key": api_key,
+            "pd_session_index": 23,
+        }
         async with _client() as client:
             responses = await asyncio.gather(
                 *(
@@ -291,6 +296,7 @@ class TestStartSessionIdempotency:
         assert all(response.status_code == 200 for response in responses)
         assert all(response.json() == responses[0].json() for response in responses)
         assert len(srv._session_cache) == 1
+        assert next(iter(srv._session_cache.values())).pd_session_index == 23
         assert srv._capacity == 0
 
     @pytest.mark.asyncio
@@ -313,12 +319,16 @@ class TestStartSessionIdempotency:
                     base_url="http://testserver",
                     task_id="group",
                     admin_api_key=_ADMIN_KEY,
+                    pd_session_index=index,
                 )
-                for _ in range(16)
+                for index in range(16)
             ]
             await asyncio.gather(*(proxy.__aenter__() for proxy in proxies))
 
         assert len({proxy.session_id for proxy in proxies}) == 16
+        assert {
+            srv._session_cache[proxy.session_id].pd_session_index for proxy in proxies
+        } == set(range(16))
         assert len(srv._session_start_requests) == 16
         assert srv._capacity == 0
 

@@ -99,6 +99,7 @@ class OpenAIProxyClient:
         processor_cache_group_id: str | None = None,
         processor_cache_group_size: int = 1,
         shared_tensor_resolver: SharedTensorResolver | None = None,
+        pd_session_index: int | None = None,
     ):
         self._session = session
         self.base_url = ensure_end_with_slash(base_url)
@@ -107,6 +108,7 @@ class OpenAIProxyClient:
         self._processor_cache_group_id = processor_cache_group_id
         self._processor_cache_group_size = processor_cache_group_size
         self._shared_tensor_resolver = shared_tensor_resolver
+        self._pd_session_index = pd_session_index
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
@@ -251,6 +253,7 @@ class OpenAIProxyClient:
                 processor_cache_group_id=self._processor_cache_group_id,
                 processor_cache_group_size=self._processor_cache_group_size,
                 request_id=uuid.uuid4().hex,
+                pd_session_index=self._pd_session_index,
             ),
             headers=self._admin_auth_headers(),
         )
