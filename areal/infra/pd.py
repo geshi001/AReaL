@@ -265,39 +265,68 @@ class PDTransport:
                 "do_remote_prefill": False,
             }
         }
+        cancelled = False
+
+        def finish(result: dict) -> dict:
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
 
         async def send(endpoint: PDEndpoint, body: dict, dp_rank: int) -> dict:
-            return await arequest_with_retry(
-                session=session,
-                addr=endpoint.address,
-                endpoint="/inference/v1/generate",
-                payload=body,
-                headers={
-                    "X-data-parallel-rank": str(dp_rank),
-                    VERSION_HEADER: str(version),
-                },
-                max_retries=1,
-                timeout=timeout,
+            nonlocal cancelled
+            task = asyncio.create_task(
+                arequest_with_retry(
+                    session=session,
+                    addr=endpoint.address,
+                    endpoint="/inference/v1/generate",
+                    payload=body,
+                    headers={
+                        "X-data-parallel-rank": str(dp_rank),
+                        VERSION_HEADER: str(version),
+                    },
+                    max_retries=1,
+                    timeout=timeout,
+                )
             )
+            while not task.done():
+                try:
+                    if not cancelled:
+                        return await asyncio.shield(task)
+                    await arequest_with_retry(
+                        session=session,
+                        addr=endpoint.address,
+                        endpoint="/areal_pd/interrupt",
+                        payload={"request_ids": [body["request_id"]]},
+                        max_retries=1,
+                        timeout=timeout,
+                    )
+                    await asyncio.wait([task], timeout=0.1)
+                except asyncio.CancelledError:
+                    if task.cancelled():
+                        raise
+                    cancelled = True
+            return task.result()
 
         async with asyncio.timeout(timeout):
             response = await send(plan.prefill, prefill, plan.prefill_dp_rank)
             # A version fence aborts an old segment without submitting stale KV.
             if response.get("areal_pd_stale"):
-                return response
+                return finish(response)
             transfer = response.get("kv_transfer_params")
             choices = response.get("choices", [])
             if not transfer and choices and choices[0]["finish_reason"] == "abort":
                 # P's speculative transport token is never a policy sample.
-                return {
-                    "choices": [
-                        {
-                            "token_ids": [],
-                            "logprobs": {"content": []},
-                            "finish_reason": "abort",
-                        }
-                    ],
-                }
+                return finish(
+                    {
+                        "choices": [
+                            {
+                                "token_ids": [],
+                                "logprobs": {"content": []},
+                                "finish_reason": "abort",
+                            }
+                        ],
+                    }
+                )
             if not transfer or not transfer["do_remote_prefill"]:
                 raise RuntimeError(
                     "PD prefill did not return Mooncake KV transfer metadata"
@@ -307,4 +336,4 @@ class PDTransport:
             decode["sampling_params"]["extra_args"] = {"kv_transfer_params": transfer}
             # P's one generated token is transport metadata, NOT training output.
             result = await send(plan.decode, decode, plan.decode_dp_rank)
-            return result
+            return finish(result)
