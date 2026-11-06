@@ -96,6 +96,7 @@ class RolloutController:
 
         # Round-robin scheduling
         self._current_worker_idx = 0
+        self._pd_session_idx = 0
 
         # State
         self._version_lock = Lock()
@@ -471,15 +472,20 @@ class RolloutController:
         self.prefill_workers.clear()
         self.workers.clear()
 
-    async def _configure_pd_clients(
-        self, workers, engine_name_fn, server_infos=None
-    ) -> None:
+    async def _configure_pd_clients(self, workers, engine_name_fn) -> None:
         prefill = [
             PDEndpoint(
                 format_hostport(info.host, info.port),
                 self._pd_server_args["prefill"]["data_parallel_size"],
             )
             for info in self.prefill_server_infos
+        ]
+        decode = [
+            PDEndpoint(
+                format_hostport(info.host, info.port),
+                self._pd_server_args["decode"]["data_parallel_size"],
+            )
+            for info in self.server_infos
         ]
         await asyncio.gather(
             *[
@@ -488,18 +494,9 @@ class RolloutController:
                     engine_name=engine_name_fn(rank),
                     method="configure_pd",
                     prefill=prefill,
-                    decode=PDEndpoint(
-                        format_hostport(info.host, info.port),
-                        self._pd_server_args["decode"]["data_parallel_size"],
-                    ),
+                    decode=decode,
                 )
-                for rank, (worker, info) in enumerate(
-                    zip(
-                        workers,
-                        self.server_infos if server_infos is None else server_infos,
-                        strict=True,
-                    )
-                )
+                for rank, worker in enumerate(workers)
             ]
         )
 
@@ -633,7 +630,7 @@ class RolloutController:
         await asyncio.gather(*init_tasks)
         if self.config.pd is not None:
             await self._configure_pd_clients(
-                self.proxy_workers, self._proxy_engine_name, server_infos
+                self.proxy_workers, self._proxy_engine_name
             )
 
         logger.info(f"Proxy servers initialized. Addresses: {self.proxy_addrs}")
@@ -1025,6 +1022,10 @@ class RolloutController:
             # Choose worker via round-robin
             worker, rank = self._choose_worker()
             engine_name = self._engine_name(rank)
+            pd_kwargs = {}
+            if self.config.pd is not None:
+                pd_kwargs["pd_session_start"] = self._pd_session_idx
+                self._pd_session_idx += pending_task.group_size
 
             # NOTE: No need to call `on_rollout_submitted` here.
             # This function will be passed to `BatchTaskDispather` where
@@ -1056,6 +1057,7 @@ class RolloutController:
                     task_id=task_id,
                     callback_addr=f"http://{self.callback_addr}/callback/rollout_complete",
                     proxy_addr=proxy_addr,
+                    **pd_kwargs,
                 )
 
                 assert task_id == engine_task_id, (task_id, engine_task_id)

@@ -34,6 +34,7 @@ class StartSessionRequest(BaseModel):
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
     request_id: str | None = None  # Stable across retries of one session start.
+    pd_session_index: int | None = None
 
 
 class StartSessionResponse(BaseModel):
@@ -99,9 +100,11 @@ class SessionData:
         processor_cache: ProcessorCallCache | None = None,
         processor_cache_group_id: str | None = None,
         start_request_id: str | None = None,
+        pd_session_index: int | None = None,
     ):
         self.session_id = session_id
         self.start_request_id = start_request_id
+        self.pd_session_index = pd_session_index
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
 

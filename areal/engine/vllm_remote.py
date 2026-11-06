@@ -618,6 +618,7 @@ class RemotevLLMEngine(InferenceEngine):
         callback_addr: str | None = None,
         is_eval: bool = False,
         proxy_addr: str | None = None,
+        pd_session_start: int | None = None,
     ) -> int:
         """Submit a request to the inference engine."""
         return self._engine.submit(
@@ -630,6 +631,7 @@ class RemotevLLMEngine(InferenceEngine):
             callback_addr=callback_addr,
             is_eval=is_eval,
             proxy_addr=proxy_addr,
+            pd_session_start=pd_session_start,
         )
 
     def wait(

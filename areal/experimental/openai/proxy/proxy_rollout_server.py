@@ -656,6 +656,7 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
             processor_cache=processor_cache,
             processor_cache_group_id=request.processor_cache_group_id,
             start_request_id=request.request_id,
+            pd_session_index=request.pd_session_index,
         )
         _api_key_to_session[session_api_key] = session_id
         _session_to_api_key[session_id] = session_api_key
@@ -859,11 +860,12 @@ async def _call_client_create(
     # A session remains on the same P instance/internal-DP engine across turns.
     # This is internal metadata, not part of the black-box agent's messages.
     if getattr(_engine, "pd_enabled", False):
-        from areal.infra.pd import SESSION_KEY
+        from areal.infra.pd import SESSION_INDEX_KEY, SESSION_KEY
 
         kwargs["metadata"] = {
             **(kwargs.get("metadata") or {}),
             SESSION_KEY: f"{session_id}/{session_data.start_request_id}",
+            SESSION_INDEX_KEY: session_data.pd_session_index,
         }
 
     try:

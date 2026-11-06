@@ -42,7 +42,7 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
-from areal.infra.pd import SESSION_KEY, PDEndpoint, PDTransport
+from areal.infra.pd import SESSION_INDEX_KEY, PDEndpoint, PDTransport
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import arequest_with_retry, get_default_connector
 from areal.infra.utils.launcher import wait_llm_server_addrs
@@ -74,12 +74,14 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         workflow: RolloutWorkflow,
         group_size: int,
         logger: Logger,
+        pd_session_start: int | None = None,
     ):
         if group_size < 1:
             raise ValueError(f"group_size must be >= 1, got {group_size}")
         self.workflow = workflow
         self.group_size = group_size
         self.logger = logger
+        self.pd_session_start = pd_session_start
 
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
@@ -107,6 +109,11 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                     sample_idx=sample_idx,
                     group_size=group_context.group_size,
                     processor_cache=shared_processor_cache,
+                    pd_session_index=(
+                        self.pd_session_start + sample_idx
+                        if self.pd_session_start is not None
+                        else None
+                    ),
                 )
             )
             result = await self.workflow.arun_episode(engine, data)
@@ -647,7 +654,7 @@ class RemoteInfEngine(InferenceEngine):
             )
         self._initialized = True
 
-    def configure_pd(self, prefill: list[PDEndpoint], decode: PDEndpoint) -> None:
+    def configure_pd(self, prefill: list[PDEndpoint], decode: list[PDEndpoint]) -> None:
         self._pd_transport = PDTransport(prefill, decode)
 
     def prepare_pd_server_args(self, server_args: dict[str, Any]) -> dict[str, Any]:
@@ -871,6 +878,7 @@ class RemoteInfEngine(InferenceEngine):
         workflow_kwargs: dict[str, Any] | None,
         group_size: int = 1,
         proxy_addr: str | None = None,
+        pd_session_start: int | None = None,
     ) -> RolloutWorkflow:
         resolved: RolloutWorkflow
 
@@ -903,8 +911,10 @@ class RemoteInfEngine(InferenceEngine):
             if proxy_addr is None:
                 raise ValueError("proxy_addr is required for online mode")
             resolved = self._wrap_openai_agent(None, proxy_addr=proxy_addr)
-            if group_size > 1:
-                resolved = GroupedRolloutWorkflow(resolved, group_size, self.logger)
+            if group_size > 1 or pd_session_start is not None:
+                resolved = GroupedRolloutWorkflow(
+                    resolved, group_size, self.logger, pd_session_start
+                )
             return resolved
 
         # 1. Already a RolloutWorkflow instance
@@ -994,8 +1004,10 @@ class RemoteInfEngine(InferenceEngine):
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
         # Wrap with GroupedRolloutWorkflow if group_size > 1
-        if group_size > 1:
-            resolved = GroupedRolloutWorkflow(resolved, group_size, self.logger)
+        if group_size > 1 or pd_session_start is not None:
+            resolved = GroupedRolloutWorkflow(
+                resolved, group_size, self.logger, pd_session_start
+            )
 
         return resolved
 
@@ -1114,7 +1126,12 @@ class RemoteInfEngine(InferenceEngine):
         # A single "rid" shares the same server to allow KV cache reuse
         pd_transport = self._pd_transport
         if pd_transport is not None:
-            server_addr = pd_transport.decode.address
+            session_index = req.metadata.get(
+                SESSION_INDEX_KEY, workflow_context.get().pd_session_index
+            )
+            if session_index is None:
+                raise ValueError("PD requires a controller-assigned session index")
+            server_addr = pd_transport.plan(session_index).decode.address
         elif req.rid in self.rid_to_address:
             server_addr = self.rid_to_address[req.rid]
         else:
@@ -1156,18 +1173,10 @@ class RemoteInfEngine(InferenceEngine):
 
             # Loop until the generation is complete
             if pd_transport is not None:
-                context = workflow_context.get()
-                session_id = req.metadata.get(SESSION_KEY)
-                if session_id is None:
-                    session_id = (
-                        f"{self.engine_id}/{context.is_eval}/{context.task_id}/{context.sample_idx}"
-                        if context.task_id is not None
-                        else req.rid
-                    )
                 result = await pd_transport.generate(
                     session=session,
                     payload=http_req.payload,
-                    session_id=session_id,
+                    session_index=session_index,
                     version=request_version,
                     timeout=self.config.request_timeout,
                 )
@@ -1466,6 +1475,7 @@ class RemoteInfEngine(InferenceEngine):
         callback_addr: str | None = None,
         is_eval: bool = False,
         proxy_addr: str | None = None,
+        pd_session_start: int | None = None,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -1502,7 +1512,11 @@ class RemoteInfEngine(InferenceEngine):
 
         # Resolve workflow to a RolloutWorkflow instance
         resolved_workflow = self._resolve_workflow(
-            workflow, workflow_kwargs, group_size, proxy_addr=proxy_addr
+            workflow,
+            workflow_kwargs,
+            group_size,
+            proxy_addr=proxy_addr,
+            pd_session_start=pd_session_start,
         )
         resolved_should_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
 

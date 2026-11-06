@@ -310,6 +310,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             processor_cache_group_id=processor_cache_group_id,
             processor_cache_group_size=context.group_size,
             shared_tensor_resolver=self._shared_tensor_resolver,
+            pd_session_index=context.pd_session_index,
         )
         async with proxy_client:
             # Run the user code.
