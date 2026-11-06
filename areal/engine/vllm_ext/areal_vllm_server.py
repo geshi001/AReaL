@@ -52,14 +52,27 @@ _generation_run_event = asyncio.Event()
 _generation_run_event.set()  # Initially not paused
 _pd_policy_version = 0
 _pd_active_requests = 0
-_pd_native_request_ids: set[str] = set()
+_pd_native_request_ids: dict[str, str] = {}
 
 
-async def _interrupt_pd_requests(llm) -> None:
-    # Abort through vLLM so callers receive accumulated tokens and logprobs.
+async def _interrupt_pd_requests(llm, request_ids: list[str] | None = None) -> None:
+    # Frontend abort can discard a completed P export before its output arrives.
+    # Keep output processing alive until the engine sends its actual final output.
     # Keep the scheduler running for asynchronous Mooncake receive/DONE cleanup.
-    if _pd_native_request_ids:
-        await llm.abort(list(_pd_native_request_ids))
+    external_ids = [
+        native_id
+        for native_id, submitted_id in _pd_native_request_ids.items()
+        if request_ids is None or submitted_id in request_ids
+    ]
+    internal_ids = [
+        internal_id
+        for external_id in external_ids
+        for internal_id in llm.output_processor.external_req_ids.get(external_id, ())
+    ]
+    if internal_ids:
+        await llm.engine_core.call_utility_async(
+            "abort_requests_with_outputs", internal_ids
+        )
 
 
 async def _reset_pd_prefix_cache(llm) -> bool:
@@ -100,7 +113,10 @@ async def areal_pd_version(raw_request: Request):
 
 @router.post("/areal_pd/interrupt")
 async def areal_pd_interrupt(raw_request: Request):
-    await _interrupt_pd_requests(raw_request.app.state.engine_client)
+    payload = await raw_request.json()
+    await _interrupt_pd_requests(
+        raw_request.app.state.engine_client, payload.get("request_ids")
+    )
     return {"interrupted": True}
 
 
@@ -147,7 +163,7 @@ async def _capture_token_request_output_timing(
 ):
     is_pd = "kv_transfer_params" in (request.sampling_params.extra_args or {})
     if is_pd:
-        _pd_native_request_ids.add(request_id)
+        _pd_native_request_ids[request_id] = request.request_id
     try:
         return await _original_serve_tokens_full_generator(
             self,
@@ -159,7 +175,7 @@ async def _capture_token_request_output_timing(
         )
     finally:
         if is_pd:
-            _pd_native_request_ids.discard(request_id)
+            _pd_native_request_ids.pop(request_id, None)
 
 
 ServingTokens.serve_tokens_full_generator = _capture_token_request_output_timing
