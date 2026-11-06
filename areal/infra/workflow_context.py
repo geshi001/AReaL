@@ -47,6 +47,7 @@ class WorkflowContext:
     sample_idx: int | None = None
     group_size: int = 1
     processor_cache: ProcessorCallCache | None = None
+    pd_session_index: int | None = None
 
 
 _current_context: ContextVar[WorkflowContext] = ContextVar(

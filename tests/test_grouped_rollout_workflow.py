@@ -25,6 +25,27 @@ from areal.workflow.vision_rlvr import VisionRLVRWorkflow
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("group_size", [1, 16])
+async def test_grouped_pd_sessions_keep_independent_indices_across_turns(group_size):
+    """One globally reserved index survives every turn in a rollout session."""
+    seen = {}
+
+    class SessionWorkflow(RolloutWorkflow):
+        async def arun_episode(self, engine, data):
+            context = workflow_context.get()
+            seen[context.sample_idx] = [context.pd_session_index]
+            await asyncio.sleep(0)
+            seen[context.sample_idx].append(workflow_context.get().pd_session_index)
+            return None
+
+    grouped = GroupedRolloutWorkflow(
+        SessionWorkflow(), group_size, Mock(), pd_session_start=23
+    )
+    await grouped.arun_episode(None, {})
+    assert seen == {i: [23 + i, 23 + i] for i in range(group_size)}
+
+
+@pytest.mark.asyncio
 async def test_grouped_string_interactions_reject_duplicate_ids():
     class StringWorkflow(RolloutWorkflow):
         async def arun_episode(self, engine, data):
