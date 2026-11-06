@@ -11,13 +11,13 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NotRequired
 
 import uvicorn
 from anthropic.types.message import Message
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import (
     AnthropicAdapter,
 )
@@ -25,7 +25,10 @@ from litellm.types.utils import ModelResponse as LitellmModelResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
-from openai.types.chat.completion_create_params import CompletionCreateParams
+from openai.types.chat.completion_create_params import (
+    CompletionCreateParamsNonStreaming,
+    CompletionCreateParamsStreaming,
+)
 from openai.types.responses import Response
 from openai.types.responses.response_create_params import ResponseCreateParams
 from pydantic import BaseModel
@@ -34,7 +37,11 @@ from areal.api.cli_args import NameResolveConfig
 from areal.experimental.openai.chat_template_patches import (
     apply_keep_all_reasoning_patches,
 )
-from areal.experimental.openai.client import ArealOpenAI, PromptContextOverflowError
+from areal.experimental.openai.client import (
+    ArealOpenAI,
+    ContextLengthExceededError,
+    PromptContextOverflowError,
+)
 from areal.infra.processor_cache import ProcessorCacheRegistry
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.utils.http import validate_admin_api_key
@@ -253,6 +260,27 @@ def _remove_api_keys_for_session(session_id: str) -> None:
 # =============================================================================
 
 app = FastAPI()
+
+
+@app.exception_handler(ContextLengthExceededError)
+async def context_length_error(
+    request: Request, exc: ContextLengthExceededError
+) -> JSONResponse:
+    """Expose context exhaustion as an OpenAI input error, without prompt content."""
+    logger.warning(str(exc))
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "message": str(exc),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded",
+                "prompt_tokens": exc.prompt_tokens,
+                "max_tokens": exc.max_tokens,
+            }
+        },
+    )
 
 
 @app.get("/health")
@@ -726,6 +754,19 @@ def set_reward(
 # =============================================================================
 
 
+class _ChatCompletionNonStreaming(CompletionCreateParamsNonStreaming):
+    chat_template_kwargs: NotRequired[dict[str, Any]]
+    extra_body: NotRequired[dict[str, Any]]
+
+
+class _ChatCompletionStreaming(CompletionCreateParamsStreaming):
+    chat_template_kwargs: NotRequired[dict[str, Any]]
+    extra_body: NotRequired[dict[str, Any]]
+
+
+_ChatCompletionRequest = _ChatCompletionNonStreaming | _ChatCompletionStreaming
+
+
 async def _call_client_create(
     create_fn,
     request: dict[str, Any] | BaseModel,
@@ -775,7 +816,8 @@ async def _call_client_create(
     def _is_default_value(k: str, v: Any) -> bool:
         if isinstance(request, BaseModel):
             return v == type(request).model_fields[k].default
-        return False
+        # Chat requests are dicts; a null seed requests no sampling override.
+        return k == "seed" and v is None
 
     dropped_non_default_args = [
         (k, v)
@@ -822,7 +864,7 @@ async def _call_client_create(
         if supports_processor_cache:
             client_kwargs["processor_cache"] = session_data.processor_cache
         return await create_fn(**client_kwargs)
-    except PromptContextOverflowError:
+    except (PromptContextOverflowError, ContextLengthExceededError):
         raise
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -855,7 +897,7 @@ async def _length_finish_sse(model: str) -> AsyncGenerator[str, None]:
     response_model=None,
 )
 async def chat_completions(
-    request: CompletionCreateParams, session_id: str = Depends(_require_session_key)
+    request: _ChatCompletionRequest, session_id: str = Depends(_require_session_key)
 ) -> ChatCompletion | StreamingResponse:
     """OpenAI-compatible chat completions endpoint.
 
@@ -869,7 +911,24 @@ async def chat_completions(
             detail='Proxy server not initialized. Send requests to /create_engine then /call "initialize" first.',
         )
 
-    # CompletionCreateParams is a TypedDict (dict subclass), so use dict access.
+    # Preserve OpenAI-compatible servers' top-level template options. The Python
+    # client consumes them through extra_body; the SDK TypedDict otherwise drops them.
+    request = dict(request)
+    template_kwargs = request.pop("chat_template_kwargs", None)
+    extra_body = dict(request.get("extra_body", {}))
+    nested_template_kwargs = extra_body.get("chat_template_kwargs")
+    if nested_template_kwargs is None:
+        nested_template_kwargs = {}
+    elif not isinstance(nested_template_kwargs, dict):
+        raise HTTPException(
+            status_code=422, detail="extra_body.chat_template_kwargs must be an object"
+        )
+    if template_kwargs is not None:
+        extra_body["chat_template_kwargs"] = {
+            **nested_template_kwargs,
+            **template_kwargs,
+        }
+        request["extra_body"] = extra_body
     is_streaming = request.get("stream") is True
 
     if is_streaming:
@@ -901,6 +960,8 @@ async def chat_completions(
                     "X-Accel-Buffering": "no",
                 },
             )
+        except ContextLengthExceededError:
+            raise
         except Exception as e:
             if openai_stream is not None and hasattr(openai_stream, "aclose"):
                 await openai_stream.aclose()
@@ -1085,6 +1146,8 @@ async def anthropic_messages(
                     "X-Accel-Buffering": "no",
                 },
             )
+        except ContextLengthExceededError:
+            raise
         except Exception as e:
             # Clean up stream on error during setup
             if openai_stream is not None and hasattr(openai_stream, "aclose"):
