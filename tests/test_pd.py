@@ -25,7 +25,10 @@ from areal.api.cli_args import (
     SchedulingStrategy,
     vLLMConfig,
 )
-from areal.infra.controller.rollout_controller import RolloutController
+from areal.infra.controller.rollout_controller import (
+    RolloutController,
+    _RemoteRolloutTaskInput,
+)
 from areal.infra.pd import (
     VERSION_HEADER,
     PDEndpoint,
@@ -40,12 +43,64 @@ from areal.infra.pd import (
 from areal.utils.awex_runtime import AwexRuntimeHandle, prepare_awex_runtime
 
 
+def test_pd_session_round_robin_visits_instances_before_internal_ranks():
+    """Each session advances external rank first, independently in P and D."""
+    prefill = [PDEndpoint(f"p{i}", 4) for i in range(3)]
+    decode = [PDEndpoint(f"d{i}", 4) for i in range(3)]
+    transport = PDTransport(prefill, decode)
+    expected = [(instance, rank) for rank in range(4) for instance in range(3)]
+    for index, (instance, rank) in enumerate(expected):
+        plan = transport.plan(index)
+        assert (plan.prefill, plan.prefill_dp_rank) == (prefill[instance], rank)
+        assert (plan.decode, plan.decode_dp_rank) == (decode[instance], rank)
+        assert transport.plan(index + 12) == plan
+    asymmetric = PDTransport([PDEndpoint("p", 16)], decode)
+    assert [asymmetric.plan(i).prefill_dp_rank for i in range(16)] == list(range(16))
+    assert [asymmetric.plan(i).decode for i in range(6)] == decode * 2
+    assert [asymmetric.plan(i).decode_dp_rank for i in range(6)] == [0, 0, 0, 1, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_pd_controller_reserves_global_session_indices_across_groups(pd_config):
+    """Group sizes reserve consecutive session slots, not one slot per group."""
+    scheduler = Mock()
+    controller = RolloutController(Mock(), pd_config.rollout, scheduler)
+    controller.workers = [SimpleNamespace(id=f"rollout/{i}") for i in range(3)]
+    controller._worker_role = "rollout"
+    controller._callback_host = "127.0.0.1"
+    controller._callback_port = 8000
+    controller._staleness_manager = Mock()
+    controller.config.enable_rollout_tracing = False
+
+    async def rpc(worker, method, **kwargs):
+        if method == "submit":
+            controller._resolve_task_future(kwargs["task_id"])
+            return kwargs["task_id"]
+        assert method == "wait_for_task"
+        return {"accepted": True}
+
+    scheduler.async_call_engine = AsyncMock(side_effect=rpc)
+    tasks = [
+        _RemoteRolloutTaskInput(i, {}, "test.Workflow", {}, None, group_size=size)
+        for i, size in enumerate([4, 1, 8])
+    ]
+    await asyncio.gather(
+        *(controller._create_submit_callback(task)() for task in tasks)
+    )
+    submissions = [
+        call.kwargs
+        for call in scheduler.async_call_engine.await_args_list
+        if call.args[1] == "submit"
+    ]
+    assert [call["pd_session_start"] for call in submissions] == [0, 4, 5]
+    assert controller._pd_session_idx == 13
+    assert controller._staleness_manager.on_rollout_accepted.call_count == 3
+
+
 @pytest.mark.parametrize("replicas", [1, 3])
 @pytest.mark.asyncio
-async def test_pd_proxy_replicas_keep_decode_mapping_and_group_routing(
-    pd_config, replicas
-):
-    """CPU sharding preserves each group's D endpoint and session proxy."""
+async def test_pd_proxy_replicas_share_full_decode_pool(pd_config, replicas):
+    """Every CPU proxy can route sessions to all D instances."""
     pd_config.rollout.agent = AgentConfig(
         agent_cls_path="test.Agent", proxy_replicas_per_worker=replicas
     )
@@ -93,10 +148,10 @@ async def test_pd_proxy_replicas_keep_decode_mapping_and_group_routing(
         "d1:8000",
     ] * replicas
     assert [
-        c.kwargs["decode"].address
+        [endpoint.address for endpoint in c.kwargs["decode"]]
         for c in calls
         if c.kwargs["method"] == "configure_pd"
-    ] == ["d0:8000", "d1:8000"] * replicas
+    ] == [["d0:8000", "d1:8000"]] * (2 * replicas)
     for _ in range(2):
         for slot in range(replicas):
             for rank in range(2):
@@ -392,7 +447,7 @@ def test_pd_auto_meta_start_failure_cleans_up_without_publishing_dead_address(
 @pytest.mark.asyncio
 async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch):
     """No P token duplication or retokenization; sampling budget stays on D."""
-    transport = PDTransport([PDEndpoint("p:1", 2)], PDEndpoint("d:2", 2))
+    transport = PDTransport([PDEndpoint("p:1", 2)], [PDEndpoint("d:2", 2)])
     transfer = {
         "do_remote_prefill": True,
         "remote_request_id": "p-export",
@@ -409,7 +464,7 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
     }
     original = copy.deepcopy(payload)
     result = await transport.generate(
-        session=None, payload=payload, session_id="session", version=3, timeout=10
+        session=None, payload=payload, session_index=3, version=3, timeout=10
     )
     assert result is decoded
     p, d = [call.kwargs for call in send.await_args_list]
@@ -421,9 +476,14 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
     )
     assert p["payload"]["request_id"] != d["payload"]["request_id"]
     assert p["headers"][VERSION_HEADER] == d["headers"][VERSION_HEADER] == "3"
+    assert (
+        p["headers"]["X-data-parallel-rank"]
+        == d["headers"]["X-data-parallel-rank"]
+        == "1"
+    )
     assert p["max_retries"] == d["max_retries"] == 1
     assert payload == original
-    assert transport.plan("session") == transport.plan("session")
+    assert transport.plan(0) == transport.plan(0)
 
 
 @pytest.mark.asyncio
@@ -443,11 +503,11 @@ async def test_pd_transport_never_submits_decode_without_current_kv(
     """A stale version retries through the engine; missing KV is an error."""
     send = AsyncMock(return_value=response)
     monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
-    transport = PDTransport([PDEndpoint("p:1", 1)], PDEndpoint("d:2", 1))
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
     kwargs = dict(
         session=None,
         payload={"sampling_params": {}},
-        session_id="session",
+        session_index=0,
         version=1,
         timeout=10,
     )
@@ -472,12 +532,12 @@ async def test_pd_transport_cancellation_during_prefill_does_not_submit_decode(
 
     send = AsyncMock(side_effect=prefill)
     monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
-    transport = PDTransport([PDEndpoint("p:1", 1)], PDEndpoint("d:2", 1))
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
     task = asyncio.create_task(
         transport.generate(
             session=None,
             payload={"sampling_params": {}},
-            session_id="session",
+            session_index=0,
             version=0,
             timeout=10,
         )
@@ -497,11 +557,12 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
     """Turns share a PD routing identity without modifying normal metadata."""
     from areal.experimental.openai.proxy import proxy_rollout_server as server
     from areal.experimental.openai.proxy.server import SessionData, StartSessionRequest
-    from areal.infra.pd import SESSION_KEY
+    from areal.infra.pd import SESSION_INDEX_KEY, SESSION_KEY
 
     session = SessionData(
         session_id="session",
         start_request=StartSessionRequest(task_id="session", request_id="creation"),
+        pd_session_index=23,
         metadata={"generation_args": {"max_completion_tokens": 8}},
     )
     monkeypatch.setattr(server, "_engine", SimpleNamespace(pd_enabled=pd_enabled))
@@ -528,7 +589,11 @@ async def test_proxy_session_routing_metadata_only_applies_to_pd(
             {"messages": [{"role": "user", "content": "task"}], "metadata": metadata},
             session_id="session",
         )
-    expected = {**metadata, SESSION_KEY: "session/creation"} if pd_enabled else metadata
+    expected = (
+        {**metadata, SESSION_KEY: "session/creation", SESSION_INDEX_KEY: 23}
+        if pd_enabled
+        else metadata
+    )
     assert received == [expected, expected]
     assert metadata == {"custom": "value"}
 
