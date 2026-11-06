@@ -2,15 +2,14 @@
 
 """PD configuration resolution and token-in/token-out transport.
 
-Workflow placement stays in RolloutController. This module only selects a
-physical P endpoint for an already placed D workflow and executes the two legs.
+Workflow placement stays in RolloutController. This module maps each session's
+global round-robin index to physical P/D endpoints and executes the two legs.
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
 import json
 import socket
 import uuid
@@ -26,6 +25,7 @@ from areal.utils.network import find_free_ports
 
 PoolRole = Literal["prefill", "decode"]
 SESSION_KEY = "areal_pd_session_id"
+SESSION_INDEX_KEY = "areal_pd_session_index"
 VERSION_HEADER = "X-Areal-Policy-Version"
 
 
@@ -229,21 +229,18 @@ class PDGenerationPlan:
 
 
 class PDTransport:
-    def __init__(self, prefill: list[PDEndpoint], decode: PDEndpoint):
+    def __init__(self, prefill: list[PDEndpoint], decode: list[PDEndpoint]):
         self.prefill = prefill
         self.decode = decode
 
-    def plan(self, session_id: str) -> PDGenerationPlan:
-        digest = hashlib.sha256(session_id.encode()).digest()
-        # All instances in the P pool share the same internal-DP configuration.
-        dp_size = self.prefill[0].dp_size
-        slot = int.from_bytes(digest[:8], "big") % (len(self.prefill) * dp_size)
-        instance, dp_rank = divmod(slot, dp_size)
+    def plan(self, session_index: int) -> PDGenerationPlan:
+        prefill = self.prefill[session_index % len(self.prefill)]
+        decode = self.decode[session_index % len(self.decode)]
         return PDGenerationPlan(
-            self.prefill[instance],
-            dp_rank,
-            self.decode,
-            int.from_bytes(digest[8:16], "big") % self.decode.dp_size,
+            prefill,
+            (session_index // len(self.prefill)) % prefill.dp_size,
+            decode,
+            (session_index // len(self.decode)) % decode.dp_size,
         )
 
     async def generate(
@@ -251,11 +248,11 @@ class PDTransport:
         *,
         session,
         payload: dict,
-        session_id: str,
+        session_index: int,
         version: int,
         timeout: float,
     ) -> dict:
-        plan = self.plan(session_id)
+        plan = self.plan(session_index)
         # Each partial segment is a fresh KV transfer, never reuse stale metadata.
         request_id = uuid.uuid4().hex
         # Token arrays are read-only; isolate only the parameters changed per leg.
