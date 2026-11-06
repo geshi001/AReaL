@@ -1,0 +1,17 @@
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 476f53d461..9f93362e5e 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1840,6 +1840,12 @@ class EngineCoreProc(EngineCore):
+             for client_index, req_ids in by_client.items():
+                 self._send_abort_outputs_to_client(list(req_ids), client_index)
+ 
++    def abort_requests_with_outputs(self, request_ids: list[str]) -> None:
++        aborted_reqs = self.scheduler.finish_requests(
++            request_ids, RequestStatus.FINISHED_ABORTED
++        )
++        self._send_abort_outputs(aborted_reqs)
++
+ 
+ class DPEngineCoreProc(EngineCoreProc):
+     """ZMQ-wrapper for running EngineCore in background process

@@ -10,6 +10,7 @@ than as messages, so the server never re-renders the conversation.
 
 import base64
 from io import BytesIO
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -28,12 +29,18 @@ async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch,
     """Abort uses native external IDs and retains the normal response path."""
     from areal.engine.vllm_ext import areal_vllm_server as server
 
-    ids = set()
+    ids = {}
     monkeypatch.setattr(server, "_pd_native_request_ids", ids)
-    llm = SimpleNamespace(abort=AsyncMock())
+    llm = SimpleNamespace(
+        abort=AsyncMock(),
+        output_processor=SimpleNamespace(
+            external_req_ids={"pd-native": ["core-native"]}
+        ),
+        engine_core=SimpleNamespace(call_utility_async=AsyncMock()),
+    )
 
     async def serve(*args):
-        assert ids == {"pd-native"}
+        assert ids == {"pd-native": "pd-client"}
         await server._interrupt_pd_requests(llm)
         if fails:
             raise RuntimeError("response failed")
@@ -41,7 +48,8 @@ async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch,
 
     monkeypatch.setattr(server, "_original_serve_tokens_full_generator", serve)
     request = SimpleNamespace(
-        sampling_params=SimpleNamespace(extra_args={"kv_transfer_params": {}})
+        request_id="pd-client",
+        sampling_params=SimpleNamespace(extra_args={"kv_transfer_params": {}}),
     )
     call = server._capture_token_request_output_timing(
         None, request, None, "pd-native", None, None
@@ -51,8 +59,83 @@ async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch,
             await call
     else:
         assert await call == "partial-output"
-    llm.abort.assert_awaited_once_with(["pd-native"])
+    llm.engine_core.call_utility_async.assert_awaited_once_with(
+        "abort_requests_with_outputs", ["core-native"]
+    )
+    llm.abort.assert_not_awaited()
     assert not ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, ["client-a"], ["missing"]])
+async def test_pd_interrupt_selects_only_owned_native_requests(monkeypatch, selected):
+    """A cancelled segment cannot abort another session sharing its server."""
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    monkeypatch.setattr(
+        server,
+        "_pd_native_request_ids",
+        {"native-a": "client-a", "native-b": "client-b"},
+    )
+    mapping = {"native-a": ["core-a"], "native-b": ["core-b"]}
+    llm = SimpleNamespace(
+        abort=AsyncMock(),
+        output_processor=SimpleNamespace(external_req_ids=mapping),
+        engine_core=SimpleNamespace(call_utility_async=AsyncMock()),
+    )
+    request = SimpleNamespace(
+        json=AsyncMock(
+            return_value={} if selected is None else {"request_ids": selected}
+        ),
+        app=SimpleNamespace(state=SimpleNamespace(engine_client=llm)),
+    )
+    await server.areal_pd_interrupt(request)
+    expected = (
+        ["core-a", "core-b"]
+        if selected is None
+        else (["core-a"] if selected == ["client-a"] else [])
+    )
+    if expected:
+        llm.engine_core.call_utility_async.assert_awaited_once_with(
+            "abort_requests_with_outputs", expected
+        )
+    else:
+        llm.engine_core.call_utility_async.assert_not_awaited()
+    llm.abort.assert_not_awaited()
+    assert mapping == {"native-a": ["core-a"], "native-b": ["core-b"]}
+
+
+@pytest.mark.parametrize("already_finished", [False, True])
+def test_core_abort_outputs_do_not_replace_completed_exports(already_finished):
+    """Only engine-confirmed aborts emit an abort, never a completed P export."""
+    from unittest.mock import Mock
+
+    from vllm.v1.engine import FinishReason
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.request import RequestStatus
+
+    requests = [SimpleNamespace(request_id="core-a", client_index=0)]
+    engine = EngineCoreProc.__new__(EngineCoreProc)
+    engine.scheduler = SimpleNamespace(
+        finish_requests=Mock(return_value=[] if already_finished else requests)
+    )
+    engine.output_queue = Queue()
+    completed_export = object()
+    if already_finished:
+        engine.output_queue.put((0, completed_export))
+    engine.abort_requests_with_outputs(["core-a"])
+    engine.scheduler.finish_requests.assert_called_once_with(
+        ["core-a"], RequestStatus.FINISHED_ABORTED
+    )
+    client, output = engine.output_queue.get_nowait()
+    assert client == 0
+    if already_finished:
+        assert output is completed_export
+    else:
+        assert output.outputs[0].request_id == "core-a"
+        assert output.outputs[0].finish_reason == FinishReason.ABORT
+        assert output.outputs[0].new_token_ids == []
+    assert engine.output_queue.empty()
 
 
 @pytest.mark.asyncio
