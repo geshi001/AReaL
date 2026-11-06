@@ -582,18 +582,42 @@ async def test_pd_prefill_abort_drops_transport_token_without_submitting_decode(
 
 
 @pytest.mark.asyncio
-async def test_pd_transport_cancellation_during_prefill_does_not_submit_decode(
-    monkeypatch,
-):
-    """Cancellation propagates; it must not start an unowned second leg."""
+@pytest.mark.parametrize("phase", ["prefill", "handoff", "decode", "timeout"])
+async def test_pd_cancel_finishes_export_handoff_before_propagating(monkeypatch, phase):
+    """Cancellation must not abandon P exports or an owned D receive."""
     entered = asyncio.Event()
+    interrupted = asyncio.Event()
+    calls = []
+    transfer = {"do_remote_prefill": True, "remote_request_id": "p-export"}
 
-    async def prefill(**kwargs):
-        entered.set()
-        await asyncio.Event().wait()
+    async def request(**kwargs):
+        calls.append(kwargs)
+        if kwargs["endpoint"] == "/areal_pd/interrupt":
+            if kwargs["addr"] not in generation:
+                return {"interrupted": True}
+            assert kwargs["payload"]["request_ids"] == [
+                generation[kwargs["addr"]]["request_id"]
+            ]
+            interrupted.set()
+            return {"interrupted": True}
+        body = kwargs["payload"]
+        generation[kwargs["addr"]] = body
+        if kwargs["addr"] == "p:1":
+            if phase in ("prefill", "handoff", "timeout"):
+                entered.set()
+                await interrupted.wait()
+                interrupted.clear()
+            if phase == "prefill":
+                return {"choices": [{"finish_reason": "abort"}]}
+            return {"kv_transfer_params": transfer}
+        assert body["sampling_params"]["extra_args"]["kv_transfer_params"] == transfer
+        if phase == "decode":
+            entered.set()
+        await interrupted.wait()
+        return {"choices": [{"finish_reason": "abort"}]}
 
-    send = AsyncMock(side_effect=prefill)
-    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    generation = {}
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", request)
     transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
     task = asyncio.create_task(
         transport.generate(
@@ -601,14 +625,16 @@ async def test_pd_transport_cancellation_during_prefill_does_not_submit_decode(
             payload={"sampling_params": {}},
             session_index=0,
             version=0,
-            timeout=10,
+            timeout=0.02 if phase == "timeout" else 2,
         )
     )
     await entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert send.await_count == 1
+    if phase != "timeout":
+        task.cancel()
+    with pytest.raises(TimeoutError if phase == "timeout" else asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+    assert set(generation) == ({"p:1"} if phase == "prefill" else {"p:1", "d:2"})
+    assert any(c["endpoint"] == "/areal_pd/interrupt" for c in calls)
 
 
 @pytest.mark.asyncio
