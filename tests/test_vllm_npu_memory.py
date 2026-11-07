@@ -71,7 +71,9 @@ def test_pd_resume_prepares_lazy_buffers_only_after_hccl_cleanup(
     worker = module.VLLMWorkerExtension()
     worker.device = "npu:9"
     worker.vllm_config = SimpleNamespace(
-        additional_config={"enable_sleep_mode_extra_cleanup": cleanup}
+        additional_config={
+            "rl_config": {"enabled": True, "sleep_mode_extra_cleanup": cleanup}
+        }
     )
     worker.execute_dummy_batch = lambda: events.append("dummy")
 
@@ -107,7 +109,9 @@ def test_pd_resume_memory_budget_uses_original_fraction_on_every_wake(monkeypatc
     worker = module.VLLMWorkerExtension()
     worker.device = "npu:9"
     worker.vllm_config = SimpleNamespace(
-        additional_config={"enable_sleep_mode_extra_cleanup": True}
+        additional_config={
+            "rl_config": {"enabled": True, "sleep_mode_extra_cleanup": True}
+        }
     )
     worker.execute_dummy_batch = Mock()
     worker.areal_restore_memory_budget()
