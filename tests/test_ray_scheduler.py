@@ -634,11 +634,11 @@ async def test_build_vllm_multi_node_args_assigns_node_local_dp(
         expected = {
             **original,
             "data_parallel_size_local": local_dp,
-            "data_parallel_start_rank": node_rank * local_dp,
             "data_parallel_address": "10.0.0.1",
             "data_parallel_rpc_port": 12345,
         }
         if node_rank:
+            expected["data_parallel_start_rank"] = node_rank * local_dp
             expected.pop("host")
             expected.pop("port")
             expected["headless"] = True
@@ -767,7 +767,7 @@ async def test_node_local_dp_remains_single_node_after_dense_engine_reset(
     )
     for args in (head, workers[0]):
         parallel = vllm_engine_config(args).parallel_config
-        assert parallel.data_parallel_rank == args["data_parallel_start_rank"]
+        assert parallel.data_parallel_rank == args.get("data_parallel_start_rank", 0)
         assert parallel.data_parallel_size_local == dp_size // n_nodes
         assert parallel.data_parallel_hybrid_lb is False
 
