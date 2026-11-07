@@ -498,7 +498,8 @@ class RayMultiNodeRolloutCoordinator:
                 )
 
             head_args.update(common_args)
-            head_args[rank_arg] = 0
+            if not use_node_local_dp:
+                head_args[rank_arg] = 0
             for node_rank in range(1, n_nodes):
                 args = copy.deepcopy(server_args)
                 args.pop("host", None)
