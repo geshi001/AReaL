@@ -684,7 +684,7 @@ class TrainController:
         int
             The current weight version number
         """
-        return self._custom_function_call("get_version")
+        return self._custom_function_call("get_version", rpc_meta={"broadcast": False})
 
     def save(self, meta: SaveLoadMeta):
         """Save model weights and optimizer states for later use.
