@@ -1,0 +1,151 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+index e31a2e808..3cf8f867c 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+@@ -2036,8 +2036,9 @@ class MooncakeConnectorScheduler:
+                 empty_block_ids,
+                 0,
+             )
++            self._reqs_in_batch.add(request.request_id)
+             params["do_remote_prefill"] = False
+-            return False, None
++            return True, None
+ 
+         if not params.get("do_remote_decode") or request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+             return False, None
+@@ -3644,8 +3645,8 @@ class MooncakeConnectorWorker:
+ 
+             num_group_pulls = self._get_attention_group_num_need_pulls(group_spec, prefill_tp_size)
+             num_key_value_heads = self._get_attention_group_num_key_value_heads(group_spec)
+-            if has_mamba_group and num_key_value_heads == 1 and num_group_pulls == 1:
+-                # Keep a replicated single-head attention cache inside this
++            if has_mamba_group and num_key_value_heads <= self.tp_size and num_group_pulls == 1:
++                # Keep a replicated attention cache inside this
+                 # D rank's Mamba owner group so only its owner can signal that
+                 # all request state has finished transferring.
+                 replica_offset = random.Random(string_to_int64_hash(req_id)).randrange(mamba_num_group_pulls)
+diff --git a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+index 7cf309b0e..353017503 100644
+--- a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
++++ b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+@@ -5,6 +5,8 @@ class GlobalTE:
+     def __init__(self):
+         self.transfer_engine = None
+         self.is_register_buffer: bool = False
++        self.registered_buffers: list[tuple[int, int]] = []
++        self.suspended_buffers: dict[int, int] = {}
+         self.transfer_engine_lock = threading.Lock()
+         self.register_buffer_lock = threading.Lock()
+ 
+@@ -38,6 +40,29 @@ class GlobalTE:
+                 if ret_value != 0:
+                     raise RuntimeError("Mooncake memory registration failed.")
+             self.is_register_buffer = True
++            self.registered_buffers = list(zip(ptrs, sizes))
++
++    def suspend(self):
++        """Unpin quiescent KV regions before the allocator unmaps them."""
++        with self.register_buffer_lock:
++            if not self.is_register_buffer:
++                return
++            for ptr, size in self.registered_buffers:
++                if ptr in self.suspended_buffers:
++                    continue
++                if self.transfer_engine.unregister_memory(ptr) != 0:
++                    raise RuntimeError("Mooncake memory unregistration failed.")
++                self.suspended_buffers[ptr] = size
++            self.is_register_buffer = False
++
++    def resume(self):
++        """Restore registrations only after the KV allocations are mapped."""
++        with self.register_buffer_lock:
++            for ptr, size in list(self.suspended_buffers.items()):
++                if self.transfer_engine.register_memory(ptr, size) != 0:
++                    raise RuntimeError("Mooncake memory registration failed.")
++                del self.suspended_buffers[ptr]
++            self.is_register_buffer = bool(self.registered_buffers)
+ 
+ 
+ global_te = GlobalTE()
+diff --git a/vllm_ascend/ops/gdn_attn_builder.py b/vllm_ascend/ops/gdn_attn_builder.py
+index f04156395..405880735 100644
+--- a/vllm_ascend/ops/gdn_attn_builder.py
++++ b/vllm_ascend/ops/gdn_attn_builder.py
+@@ -392,6 +392,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
+             )
+ 
++    def build_for_cudagraph_capture(
++        self,
++        common_attn_metadata: CommonAttentionMetadata,
++    ) -> GDNAttentionMetadata:
++        metadata = common_attn_metadata.replace(
++            is_prefilling=torch.zeros(common_attn_metadata.num_reqs, dtype=torch.bool, device="cpu"),
++        )
++        return super().build_for_cudagraph_capture(metadata)
++
+     def _init_reorder_batch_threshold(
+         self,
+         reorder_batch_threshold: int | None = 1,
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 30c76975b..65c801341 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -3345,15 +3345,25 @@ class NPUModelRunner(GPUModelRunner):
+         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
+         if self.use_dcp or self.model_config.is_hybrid:
+             # Mamba prompt chunks must retain prefill state semantics even when
+-            # their width matches the speculative decode graph. PD recompute
+-            # starts from transferred state at N-1 and recomputes the last token.
++            # their width matches the speculative decode graph. A PD consumer
++            # starts from transferred state at N-1 and recomputes the last token,
++            # including ordinary PD without the recompute scheduler.
+             num_computed_tokens = self.input_batch.num_computed_tokens_cpu[:num_reqs]
+             num_prompt_tokens = self.input_batch.num_prompt_tokens[:num_reqs]
+             done_prefilling = num_computed_tokens >= num_prompt_tokens
++            kv_transfer_config = self.vllm_config.kv_transfer_config
+             if (
+                 not self.use_dcp
+                 and self.model_config.is_hybrid
+-                and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
++                and (
++                    is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
++                    or (
++                        self.speculative_config is None
++                        and kv_transfer_config is not None
++                        and kv_transfer_config.is_kv_consumer
++                        and not kv_transfer_config.is_kv_producer
++                    )
++                )
+             ):
+                 done_prefilling |= num_computed_tokens == num_prompt_tokens - 1
+             has_initial_state = has_initial_state and np.all(done_prefilling)
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index 670a0bab9..d5a2a7edb 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -94,6 +94,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
+ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+     plan_sparse_kv_offload_memory,
+ )
++from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+@@ -263,6 +264,7 @@ class NPUWorker(WorkerBase):
+         self.synchronize_device()
+ 
+         allocator = CaMemAllocator.get_instance()
++        global_te.suspend()
+         allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
+         free_bytes_after_sleep, total = torch.npu.mem_get_info()
+         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
+@@ -287,6 +289,8 @@ class NPUWorker(WorkerBase):
+             )
+         allocator = CaMemAllocator.get_instance()
+         allocator.wake_up(tags=tags)
++        if tags is None or "kv_cache" in tags:
++            global_te.resume()
+ 
+         # Restore the buffers after level 2 sleep
+         if len(self._sleep_saved_buffers):

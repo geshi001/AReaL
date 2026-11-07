@@ -1,0 +1,112 @@
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
+index be8130e314..ab582cb709 100644
+--- a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
+@@ -206,6 +206,19 @@ class GenerateRequest(BaseModel):
+                 )
+         return self
+ 
++    expected_token_ids: list[int] | None = None
++    """AReaL extension: the exact prompt the caller records and trains on.
++
++    ``token_ids`` carries one unexpanded placeholder per media item, because
++    the multimodal renderer expands placeholders itself. This field carries the
++    caller's locally expanded prompt instead. The server refuses to generate
++    unless the fully preprocessed engine prompt equals it, so a processor
++    mismatch between caller and server surfaces as a failed request rather than
++    as silently divergent behavior and training prompts.
++
++    When omitted, no exact-token assertion is performed.
++    """
++
+     sampling_params: SamplingParams
+     """The sampling parameters for the model."""
+ 
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+index a8a2804a06..767a9410ba 100644
+--- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+@@ -59,6 +59,41 @@ from .protocol import (
+ logger = init_logger(__name__)
+ 
+ 
++# Tokens of context shown on either side of an exact-token mismatch. Enough to
++# identify where the sequences part without echoing the prompt into logs.
++_MISMATCH_WINDOW = 8
++
++
++def _describe_prompt_mismatch(
++    expected: GenericSequence[int],
++    actual: GenericSequence[int],
++    request: GenerateRequest,
++    engine_input: EngineInput,
++) -> str:
++    """Locate an exact-token mismatch without echoing the whole prompt."""
++    shorter = min(len(expected), len(actual))
++    divergence = shorter
++    for i in range(shorter):
++        if expected[i] != actual[i]:
++            divergence = i
++            break
++
++    lo = max(0, divergence - _MISMATCH_WINDOW // 2)
++    hi = divergence + _MISMATCH_WINDOW
++    placeholders = engine_input.get("mm_placeholders") or {}
++    return (
++        "[areal-exact-token] Rendered prompt does not match "
++        "expected_token_ids. "
++        f"expected_len={len(expected)} actual_len={len(actual)} "
++        f"first_divergence={divergence} "
++        f"expected[{lo}:{hi}]={list(expected[lo:hi])} "
++        f"actual[{lo}:{hi}]={list(actual[lo:hi])} "
++        f"media_items={len(request.content_parts or ())} "
++        "placeholders="
++        f"{ {modality: len(v) for modality, v in placeholders.items()} }"
++    )
++
++
+ class ServingTokens(GenerateBaseServing):
+     """Provides Tokens IN <> Tokens OUT functionality to vLLM API."""
+ 
+@@ -251,6 +286,24 @@ class ServingTokens(GenerateBaseServing):
+             else await self._get_trace_headers(raw_request.headers)
+         )
+ 
++        if request.expected_token_ids is not None:
++            actual_prompt_ids = engine_input.get("prompt_token_ids")
++            if actual_prompt_ids is None:
++                return self.create_error_response(
++                    "[areal-exact-token] Cannot verify expected_token_ids: "
++                    "this request produced no prompt_token_ids, so the "
++                    "sequence the engine would run is unknown."
++                )
++            if list(actual_prompt_ids) != list(request.expected_token_ids):
++                return self.create_error_response(
++                    _describe_prompt_mismatch(
++                        request.expected_token_ids,
++                        actual_prompt_ids,
++                        request,
++                        engine_input,
++                    )
++                )
++
+         # Extract data_parallel_rank from header (router can inject it)
+         data_parallel_rank = self._get_data_parallel_rank(raw_request)
+         session_id = self._get_session_id_from_headers(raw_request)
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index ffc9a5de7e..3a8420e5c2 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1992,6 +1992,12 @@ class EngineCoreProc(EngineCore):
+             for client_index, req_ids in by_client.items():
+                 self._send_abort_outputs_to_client(list(req_ids), client_index)
+ 
++    def abort_requests_with_outputs(self, request_ids: list[str]) -> None:
++        aborted_reqs = self.scheduler.finish_requests(
++            request_ids, RequestStatus.FINISHED_ABORTED
++        )
++        self._send_abort_outputs(aborted_reqs)
++
+ 
+ class DPEngineCoreProc(EngineCoreProc):
+     """ZMQ-wrapper for running EngineCore in background process
