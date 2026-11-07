@@ -86,11 +86,10 @@ class VLLMWorkerExtension:
             )
 
     def areal_prepare_generation(self):
-        if (
-            current_platform.device_type != "npu"
-            or not self.vllm_config.additional_config.get(
-                "enable_sleep_mode_extra_cleanup", False
-            )
+        rl_config = self.vllm_config.additional_config.get("rl_config", {})
+        if current_platform.device_type != "npu" or not (
+            rl_config.get("enabled", False)
+            and rl_config.get("sleep_mode_extra_cleanup", False)
         ):
             return
         current_platform.set_device(self.device)
