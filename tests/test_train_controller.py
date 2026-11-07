@@ -391,6 +391,9 @@ class TestTrainControllerWeightManagement:
         # Verify get_version was called on engines
         engine_calls = [call[1] for call in train_controller.scheduler.engine_calls]
         assert "get_version" in engine_calls
+        for _, method, _, kwargs in train_controller.scheduler.engine_calls:
+            if method == "get_version":
+                assert kwargs["rpc_meta"] == {"broadcast": False}
 
     def test_save(self, train_controller, ft_spec):
         """Test save() method."""
