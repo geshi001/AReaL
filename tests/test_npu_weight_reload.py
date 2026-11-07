@@ -214,6 +214,7 @@ async def test_xccl_buckets_pause_once_until_finalization(server_handlers):
             reset_mm_cache=reset,
             collective_rpc=rpc,
             resume_generation=resume,
+            vllm_config=SimpleNamespace(kv_transfer_config=None),
         )
     )
     for _ in range(2):
