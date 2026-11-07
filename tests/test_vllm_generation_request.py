@@ -246,9 +246,11 @@ async def test_resume_prepares_pd_workers_before_admitting_requests(
         server._generation_run_event.set()
 
     async def prepare(method):
+        llm.resume_generation.assert_not_awaited()
+        if method == "areal_finish_weight_update":
+            return
         assert method == "areal_prepare_generation"
         assert not server._generation_run_event.is_set()
-        llm.resume_generation.assert_not_awaited()
         if warmup_fails:
             raise RuntimeError("warmup failed")
 
@@ -269,7 +271,10 @@ async def test_resume_prepares_pd_workers_before_admitting_requests(
         await server.areal_continue_generation(request)
         llm.resume_generation.assert_awaited_once()
         assert server._generation_run_event.is_set()
-    assert llm.collective_rpc.await_count == int(pd and not already_running)
+    expected = [call("areal_finish_weight_update")]
+    if pd and not already_running:
+        expected.append(call("areal_prepare_generation"))
+    assert llm.collective_rpc.await_args_list == expected
 
 
 def test_vllm_server_args_enable_routed_expert_capture():
