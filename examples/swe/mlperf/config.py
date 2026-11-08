@@ -88,10 +88,10 @@ def validate_proxy_config(
     agent = config.rollout.agent
     if agent is None or agent.agent_cls_path != AGENT_PATH:
         raise ValueError(f"rollout.agent.agent_cls_path must be {AGENT_PATH}")
-    if agent.mode != "inline" or agent.export_style != "individual":
-        raise ValueError("MLPerf SWE requires inline mode and individual export")
-    if agent.chat_template_type != "hf":
-        raise ValueError("MLPerf SWE requires the hf chat template")
+    if agent.mode != "inline":
+        raise ValueError("MLPerf SWE requires inline mode")
+    if agent.export_style == "concat" and agent.chat_template_type != "concat":
+        raise ValueError("Concat export requires the concat chat template")
     timeouts = {
         "nemo_gym.request_timeout_seconds": config.nemo_gym.request_timeout_seconds,
         "nemo_gym.cancellation_timeout_seconds": config.nemo_gym.cancellation_timeout_seconds,
