@@ -371,6 +371,23 @@ def _training_config():
     )
 
 
+@pytest.mark.parametrize("export_style", ["individual", "concat"])
+def test_proxy_config_allows_concat_template(export_style):
+    """Concat token construction supports individual and parent-chain export."""
+    config = _training_config()
+    config.rollout.agent.chat_template_type = "concat"
+    config.rollout.agent.export_style = export_style
+    validate_proxy_config(config)
+
+
+def test_proxy_config_rejects_concat_export_with_hf_template():
+    """HF-retokenized turns cannot be exported as an exact token parent chain."""
+    config = _training_config()
+    config.rollout.agent.export_style = "concat"
+    with pytest.raises(ValueError, match="concat chat template"):
+        validate_proxy_config(config)
+
+
 def test_proxy_config_allows_episode_reward_groups_but_rejects_advantage_groups():
     """Variable turn counts require metadata-aware normalization."""
     config = _training_config()
