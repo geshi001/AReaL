@@ -372,9 +372,18 @@ class TestTrainControllerWeightManagement:
 
         train_controller.set_version(42)
 
-        # Verify set_version was called on engines
-        engine_calls = [call[1] for call in train_controller.scheduler.engine_calls]
-        assert "set_version" in engine_calls
+        calls = [
+            call
+            for call in train_controller.scheduler.engine_calls
+            if call[1] == "set_version"
+        ]
+        assert [
+            (worker_id, args[1:], kwargs["rpc_meta"])
+            for worker_id, _, args, kwargs in calls
+        ] == [
+            (worker.id, (42,), {"broadcast": False})
+            for worker in train_controller.workers
+        ]
 
     def test_get_version(self, train_controller, ft_spec):
         """Test get_version() method."""
