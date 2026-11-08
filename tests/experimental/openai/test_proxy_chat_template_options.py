@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from openai.types.chat import ChatCompletion
 from pydantic import TypeAdapter
 
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
@@ -16,9 +17,23 @@ def proxy(monkeypatch):
     """Use real HTTP validation with a lightweight client at the model boundary."""
     calls = []
 
-    async def create(messages, areal_cache, temperature, top_p, extra_body=None):
+    async def create(
+        messages,
+        areal_cache,
+        temperature,
+        top_p,
+        top_k,
+        max_completion_tokens,
+        extra_body=None,
+    ):
         calls.append(extra_body)
-        return {"id": "test-completion", "choices": []}
+        return ChatCompletion(
+            id="test-completion",
+            choices=[],
+            created=0,
+            model="policy",
+            object="chat.completion",
+        )
 
     monkeypatch.setattr(
         srv,
