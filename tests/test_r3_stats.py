@@ -44,6 +44,7 @@ def _collectors(tracker, group=None):
             export_all=tracker.export,
         ),
         "mpu": SimpleNamespace(get_pipeline_model_parallel_world_size=lambda: 1),
+        "nullcontext": nullcontext,
     }
     code = compile(ast.Module(body=[recording], type_ignores=[]), str(path), "exec")
     exec(
@@ -56,6 +57,7 @@ def _collectors(tracker, group=None):
     )
     instance = SimpleNamespace(
         parallel_strategy=SimpleNamespace(context_parallel_size=1),
+        is_offload=False,
         _offload_aware_context=nullcontext,
         data_parallel_group=group,
         data_parallel_group_gloo=group,

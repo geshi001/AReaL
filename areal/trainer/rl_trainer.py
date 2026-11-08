@@ -1028,7 +1028,11 @@ class PPOTrainer:
             # Actor already onloaded; engine-internal _offload_aware_context
             # calls in update_weights/save are no-ops.
 
-            actor_stats = None
+            actor_stats = (
+                self.actor.export_stats()
+                if self._pd_weight_update_metas and self._should_offload_rollout
+                else None
+            )
 
             with (
                 stats_tracker.record_timing("update_weights"),
@@ -1568,6 +1572,7 @@ class PPOTrainer:
     ):
         # Upload statistics to the logger (e.g., wandb)
         stats = actor_stats if actor_stats is not None else self.actor.export_stats()
+        stats.update(stats_tracker.export_all())
         stats.update(self.rollout.export_stats())
         if self.eval_rollout is not None:
             stats.update(self.eval_rollout.export_stats())
