@@ -127,6 +127,8 @@ def _assert_failed_attempt(result, *, is_eval):
     assert result["versions"].tolist() == [[-1, -1]]
     assert result["is_truncated"].tolist() == [False]
     assert result["rollout_rewards"] == [0.0]
+    assert result["request_timings"] == [[]]
+    assert result["session_timings"] == [{}]
 
 
 @pytest.mark.asyncio
