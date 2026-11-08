@@ -193,11 +193,12 @@ configuration. The deprecated `areal.infra.launcher.local` entrypoint forces SPM
 and cannot launch this integration.
 
 Use single-controller mode (`AREAL_SPMD_MODE` unset or `0`). The entrypoint requires v1
-actor/rollout engines, inline proxy mode, HF chat templates, and individual turn export.
-It preserves group-level **reward** normalization, which uses episode metadata in this
-checkout. Group-level **advantage** normalization is rejected because it cannot handle
-variable numbers of exported turns; batch-level normalization or `null` is supported. It
-does not silently change your training objective.
+actor/rollout engines and inline proxy mode. HF chat templates require individual turn
+export; concat chat templates support individual or concat export. It preserves
+group-level **reward** normalization, which uses episode metadata in this checkout.
+Group-level **advantage** normalization is rejected because it cannot handle variable
+numbers of exported turns; batch-level normalization or `null` is supported. It does not
+silently change your training objective.
 
 The Qwen recipe starts with one rollout group and four attempts per task; the head needs
 capacity for at least four to execute them together. The head also runs sandbox tasks,
