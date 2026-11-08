@@ -85,6 +85,11 @@ def _reset_proxy(monkeypatch):
     monkeypatch.setattr(srv, "_admin_api_key", _ADMIN_KEY)
     monkeypatch.setattr(srv, "_lock", threading.Lock())
     monkeypatch.setattr(srv, "_last_cleanup_time", 0.0)
+    monkeypatch.setattr(
+        srv,
+        "_generation_params",
+        {"temperature": 0.7, "top_p": 0.9, "top_k": -1, "max_completion_tokens": 16},
+    )
     monkeypatch.setattr(srv, "_processor_cache_registry", ProcessorCacheRegistry())
     monkeypatch.setattr(srv, "_group_tensor_store_registry", GroupTensorStoreRegistry())
 
