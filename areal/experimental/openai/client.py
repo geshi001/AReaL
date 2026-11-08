@@ -1189,7 +1189,12 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                 ):
                     # Remove the interaction from cache on failure
                     del cache[completion_id]
-                raise PromptContextOverflowError(
+                if self.chat_template_type == "concat" and stream:
+                    raise PromptContextOverflowError(
+                        f"len of prompt tokens {len(prompt_token_ids)} exceeds "
+                        f"max_total_tokens {max_total_tokens_final}"
+                    )
+                raise ValueError(
                     f"len of prompt tokens {len(prompt_token_ids)} exceeds "
                     f"max_total_tokens {max_total_tokens_final}"
                 )
