@@ -107,6 +107,8 @@ class MLPerfSWEWorkflow(RolloutWorkflow):
             "is_truncated": torch.zeros(1, dtype=torch.bool, device="cpu"),
             "begin_of_trajectory": torch.ones(1, dtype=torch.int32, device="cpu"),
             "rollout_rewards": [0.0],
+            "request_timings": [[]],
+            "session_timings": [{}],
         }
         if self.r3_shape is not None:
             trajectory["routed_experts"] = torch.zeros(
