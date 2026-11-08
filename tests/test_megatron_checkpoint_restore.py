@@ -2,6 +2,7 @@
 """Model-only restore must initialize optimizer master weights from the model."""
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -107,3 +108,31 @@ def test_checkpoint_context_restores_released_storage_and_original_tags(tags, fa
     torch.testing.assert_close(actual[:4], torch.full((4,), 9.0), rtol=0, atol=0)
     if "weights" in tags:
         assert tensor.untyped_storage().nbytes() == 0
+
+
+@pytest.mark.parametrize("tms_offloaded", [False, True])
+def test_stats_export_only_onloads_tms_allocations(monkeypatch, tms_offloaded):
+    """Non-TMS stats survive weight offload and must not restore model buffers."""
+    pytest.importorskip("megatron.core")
+    from areal.engine import megatron_engine
+
+    engine = SimpleNamespace(
+        parallel_strategy=SimpleNamespace(context_parallel_size=1),
+        data_parallel_group=None,
+        data_parallel_group_gloo=None,
+        is_offload=tms_offloaded,
+        released_tags=set() if tms_offloaded else {"weights", "optimizer"},
+        _offload_aware_context=Mock(return_value=nullcontext()),
+    )
+    monkeypatch.setattr(
+        megatron_engine.mpu, "get_pipeline_model_parallel_world_size", lambda: 1
+    )
+    monkeypatch.setattr(
+        megatron_engine.stats_tracker, "export_all", lambda **_: {"grad_norm": 0.1}
+    )
+
+    assert megatron_engine.MegatronEngine.export_stats(engine) == {"grad_norm": 0.1}
+    assert engine._offload_aware_context.call_count == int(tms_offloaded)
+    assert engine.released_tags == (
+        set() if tms_offloaded else {"weights", "optimizer"}
+    )
