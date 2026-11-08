@@ -13,6 +13,7 @@ from examples.swe.mlperf.config import MLPerfValidationConfig
 from examples.swe.mlperf.trainer import MLPerfSWETrainer
 from examples.swe.mlperf.workflow import VALIDATION_TASK_INDEX
 
+from areal.api.io_struct import WeightUpdateMeta
 from areal.trainer import rl_trainer
 from areal.trainer.rl_trainer import PPOTrainer
 
@@ -239,6 +240,60 @@ def test_validation_stats_merge_once_without_mutating_supplied_actor_stats(
     trainer.actor.export_stats.assert_called_once()
     next_stats = trainer.stats_logger.commit.call_args.args[3]
     assert not any(key.startswith("mlperf_validation/") for key in next_stats)
+
+
+def test_pd_colocation_exports_actor_stats_before_resuming_inference(trainer_factory):
+    """Keep NPU statistics inside the pause and retain later controller timings."""
+    trainer = trainer_factory()
+    trainer.config.total_train_epochs = 1
+    trainer.config.total_train_steps = 1
+    trainer.config.memory_profiler = None
+    trainer.config.gconfig = SimpleNamespace(n_samples=1)
+    trainer.config.actor.should_compute_prox_logp = lambda: False
+    trainer.recover_info = None
+    trainer.train_dataloader = [{}]
+    trainer.teachers = []
+    trainer.critic = trainer.ref = trainer.data_controller = None
+    trainer.eval_rollout = None
+    trainer.saver = Mock()
+    trainer._should_offload_actor = trainer._should_offload_rollout = True
+    trainer.weight_update_meta = WeightUpdateMeta(type="awex")
+    trainer._pd_weight_update_metas = [trainer.weight_update_meta]
+    batch = [{"input_ids": torch.ones((1, 1), dtype=torch.long)}]
+    trainer.actor.prepare_batch.return_value = batch
+    trainer.actor.compute_advantages.return_value = batch
+    trainer._maybe_inject_r3_workflow_kwargs = Mock(return_value={})
+    trainer._requires_proxy_workflow = Mock(return_value=False)
+    for method in (
+        "_collect_training_manifest_records",
+        "_write_training_manifest",
+        "_offload_rollout",
+        "_onload_model",
+        "_evaluate",
+        "_save_hf",
+        "_save_recover_checkpoint",
+        "_save_perf_tracer",
+    ):
+        setattr(trainer, method, Mock())
+    events = []
+
+    def export_actor_stats():
+        events.append("actor-stats")
+        return {"actor/reward": 0.4}
+
+    trainer.actor.export_stats.side_effect = export_actor_stats
+    trainer._update_rollout_weights = Mock(
+        side_effect=lambda version: events.append("inference-resumed")
+    )
+    rl_trainer.stats_tracker.export_all()
+
+    trainer.train(workflow="test.Workflow")
+
+    assert events == ["actor-stats", "inference-resumed"]
+    trainer.actor.export_stats.assert_called_once()
+    committed = trainer.stats_logger.commit.call_args.args[3]
+    assert committed["actor/reward"] == 0.4
+    assert "timeperf/update_weights" in committed
 
 
 @pytest.mark.parametrize(
