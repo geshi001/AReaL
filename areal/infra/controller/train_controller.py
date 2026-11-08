@@ -674,7 +674,21 @@ class TrainController:
         version : int
             The weight version number to set
         """
-        self._custom_function_call("set_version", version)
+
+        async def _call():
+            tasks = [
+                self.scheduler.async_call_engine(
+                    worker.id,
+                    "set_version",
+                    self._engine_name(rank),
+                    version,
+                    rpc_meta={"broadcast": False},
+                )
+                for rank, worker in enumerate(self.workers)
+            ]
+            await asyncio.gather(*tasks)
+
+        run_async_task(_call)
 
     def get_version(self) -> int:
         """Get the current weight version in the training engine.
