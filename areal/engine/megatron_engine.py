@@ -2507,7 +2507,7 @@ class MegatronEngine(TrainEngine):
             key_sync_gloo_group = mpu.get_data_parallel_group_gloo(
                 with_context_parallel=True
             )
-        with self._offload_aware_context():
+        with self._offload_aware_context() if self.is_offload else nullcontext():
             data = stats_tracker.export_all(
                 reduce_group=self.data_parallel_group,
                 gloo_group=self.data_parallel_group_gloo,
