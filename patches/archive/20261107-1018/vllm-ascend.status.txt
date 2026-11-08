@@ -1,0 +1,7 @@
+ M vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+ M vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+ M vllm_ascend/ops/fused_moe/fused_moe.py
+ M vllm_ascend/ops/gdn_attn_builder.py
+ M vllm_ascend/spec_decode/extract_hidden_states_proposer.py
+ M vllm_ascend/worker/model_runner_v1.py
+ M vllm_ascend/worker/worker.py
