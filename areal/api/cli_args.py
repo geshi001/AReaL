@@ -1812,6 +1812,15 @@ class PPOActorConfig(TrainEngineConfig):
             "help": "Recompute log probability and replace the log probability returned by inference."
         },
     )
+    recompute_max_retries: int = field(
+        default=1,
+        metadata={
+            "help": "Maximum extra full-batch scoring attempts after non-finite "
+            "recomputed log-probabilities. Must be a non-negative integer. "
+            "Default 1 allows two attempts. 0 disables retries and the early "
+            "finiteness check/collective. All actor ranks must use the same value."
+        },
+    )
     use_decoupled_loss: bool = field(
         default=False,
         metadata={
@@ -1923,6 +1932,13 @@ class PPOActorConfig(TrainEngineConfig):
     def __post_init__(self):
         """Validate PPO actor configuration."""
         from areal.utils.constants import ProxLogpMethod
+
+        if (
+            not isinstance(self.recompute_max_retries, int)
+            or isinstance(self.recompute_max_retries, bool)
+            or self.recompute_max_retries < 0
+        ):
+            raise ValueError("recompute_max_retries must be a non-negative integer")
 
         method = ProxLogpMethod(self.prox_logp_method)
         if method == ProxLogpMethod.REUSE:

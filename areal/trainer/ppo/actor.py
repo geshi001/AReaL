@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from areal.api import TrainEngine
 from areal.api.cli_args import PPOActorConfig, RejectionSamplingConfig
@@ -148,6 +149,7 @@ class PPOActor:
         # Log other critical config
         logger.info("=" * 70)
         logger.info("Training Parameters:")
+        logger.info(f"  recompute_max_retries: {config.recompute_max_retries}")
         logger.info(
             f"  importance_sampling_level: {getattr(config, 'importance_sampling_level', 'token')}"
         )
@@ -163,7 +165,62 @@ class PPOActor:
     @trace_perf("ppo_actor.compute_logp", category="compute")
     @torch.no_grad()
     def compute_logp(self, data: list[dict[str, Any]]) -> list[torch.Tensor] | None:
-        return batched_call(self._compute_logp, data)
+        max_retries = self.config.recompute_max_retries
+        for attempt in range(max_retries + 1):
+            result = batched_call(self._compute_logp, data)
+            # Preserve the legacy path when retries are explicitly disabled.
+            if not max_retries:
+                return result
+            if not self._recompute_has_nonfinite(result, attempt=attempt + 1):
+                if attempt:
+                    logger.warning(
+                        "Recomputed log-probabilities are finite on all actor ranks "
+                        "after %s retries",
+                        attempt,
+                    )
+                return result
+            if attempt == max_retries:
+                message = (
+                    "Recomputed prox_logp contains NaN or Inf after "
+                    f"{attempt + 1} attempts; aborting before PPO update."
+                )
+                logger.error(message)
+                raise RuntimeError(message)
+            logger.warning(
+                "Recomputed log-probabilities contain NaN or Inf on at least one "
+                "actor rank; retrying the full batch on all ranks (%s/%s)",
+                attempt + 1,
+                max_retries,
+            )
+            del result
+
+    def _recompute_has_nonfinite(
+        self, result: list[torch.Tensor] | None, *, attempt: int
+    ) -> bool:
+        if result:
+            # One device-to-host synchronization, only when retries are enabled.
+            nonfinite = (
+                ~torch.stack([torch.isfinite(x).all() for x in result]).all()
+            ).to(device="cpu", dtype=torch.int32)
+        else:
+            nonfinite = torch.zeros((), device="cpu", dtype=torch.int32)
+        distributed = dist.is_initialized()
+        group = self.engine.cpu_group if distributed else None
+        if distributed and group is None:
+            raise RuntimeError("Recompute retries require an explicit CPU group")
+        if bool(nonfinite):
+            logger.warning(
+                "Non-finite recomputed log-probabilities detected "
+                "(rank=%s, model_version=%s, attempt=%s/%s)",
+                dist.get_rank(group=group) if distributed else 0,
+                self.engine.get_version(),
+                attempt,
+                self.config.recompute_max_retries + 1,
+            )
+        if distributed:
+            # Every rank votes, including ranks with locally finite outputs.
+            dist.all_reduce(nonfinite, op=dist.ReduceOp.MAX, group=group)
+        return bool(nonfinite)
 
     def _engine_r3_enabled(self) -> bool:
         return bool(getattr(self.engine, "_r3_enabled", False))
