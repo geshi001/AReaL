@@ -434,6 +434,7 @@ def test_train_filtered_minibatch_zeroes_main_and_auxiliary_gradients(
         return {}
 
     engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(enable_mtp_training=False),
         _ensure_ready=lambda: None,
         optimizer_zero_grad=zero_grad,
         optimizer_step=optimizer_step,
@@ -631,6 +632,9 @@ def test_mtp_scale_uses_physical_tokens_with_sequence_loss(cp_size, vpp_size):
         config=SimpleNamespace(is_critic=False),
         dtype=torch.float32,
         _ensure_ready=lambda: None,
+        _prepare_r3_forward_context=lambda mb_list: None,
+        _model_vp_stage=lambda model: 0,
+        _r3_enabled=False,
         optimizer_zero_grad=lambda: None,
         optimizer_step=lambda: {},
         _normalize_batch_input=lambda inputs: (inputs, None),
