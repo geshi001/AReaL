@@ -357,3 +357,42 @@ export CUDA_LAUNCH_BLOCKING=1
 - **Check all ranks**: Always dump stacks for **all** worker processes, not just one.
   Hangs are fundamentally about rank divergence — you need to compare stacks across
   ranks to see who is waiting for whom.
+
+## Retrying non-finite actor log-probabilities
+
+`recompute_logp` scores the already generated rollout tokens with the actor before the
+PPO update. It runs in evaluation mode without gradients. Its `prox_logp` outputs
+provide the fixed proximal-policy baseline for the subsequent policy-ratio calculation.
+
+By default, the actor retries once after non-finite scoring results. Configure the
+budget in YAML:
+
+```yaml
+actor:
+  recompute_max_retries: 1
+```
+
+Or override it on the training command line with `++actor.recompute_max_retries=2`. The
+`++` form also works when the field is omitted from the YAML file.
+
+The value counts extra attempts per complete recompute call: the default `1` allows two
+scoring passes in total. Set `0` to disable retries and the early finiteness check and
+collective, restoring the previous behavior. All actor ranks must use the same value. A
+positive budget adds an output finiteness check and a CPU collective after each
+completed scoring pass.
+
+If any rank returns NaN/Inf, all actor ranks repeat the complete scoring pass with the
+same input batch and weights. Advantages and PPO updates start only after the returned
+scores are finite on all ranks. Exhausting the retry budget raises an error. Forward
+exceptions, device errors, OOMs, and failures during the PPO update are not retried.
+
+Every rank observing non-finite outputs logs a warning with its rank, model version, and
+attempt number, including on the final failed attempt. Retry, recovery, and exhaustion
+events are also logged. A reporting rank identifies where a bad result was observed, not
+necessarily where it originated.
+
+This is a workaround, not a root-cause fix. Repeating a forward pass does not restart
+the training processes or reset native-library state. Recovery after a process restart
+does not prove this retry will work. It assumes evaluation forwards do not mutate
+persistent model state; it does not roll back buffers or RNG state. A finite retry also
+cannot rule out finite but incorrect scores.
