@@ -16,7 +16,7 @@ from examples.swe.mlperf.config import MLPerfSWEEvalConfig
 from examples.swe.mlperf.preflight import RunnerHealth
 from examples.swe.mlperf.workflow import VALIDATION_TASK_INDEX
 
-from areal.api.cli_args import to_structured_cfg
+from areal.api.cli_args import PDConfig, PDPipelinePoolConfig, to_structured_cfg
 
 EXAMPLE = (
     Path(__file__).resolve().parents[1]
@@ -73,6 +73,22 @@ def eval_config(tmp_path, monkeypatch):
     return OmegaConf.to_object(
         to_structured_cfg(OmegaConf.load(EXAMPLE), MLPerfSWEEvalConfig)
     )
+
+
+@pytest.fixture
+def pd_eval_config(eval_config):
+    eval_config.rollout.backend = ""
+    eval_config.rollout.pd = PDConfig(
+        prefill=PDPipelinePoolConfig(
+            backend="vllm:d1p1t8",
+            vllm={"data_parallel_size": 2, "tensor_parallel_size": 4},
+        ),
+        decode=PDPipelinePoolConfig(
+            backend="vllm:d2p1t4",
+            vllm={"data_parallel_size": 2, "tensor_parallel_size": 2},
+        ),
+    )
+    return eval_config
 
 
 def test_example_preflight_does_not_import_trainer_or_launch_workers(
@@ -148,6 +164,44 @@ def test_create_controller_only_builds_inference(eval_config, monkeypatch):
     assert eval_config.rollout == original
 
 
+def test_pd_eval_builds_checkpoint_server_args_for_both_pools(
+    pd_eval_config, monkeypatch
+):
+    """PD evaluation resolves both pool layouts without a training actor."""
+    import areal.engine
+    import areal.infra
+
+    scheduler = Mock()
+    monkeypatch.setattr(areal.infra, "LocalScheduler", Mock(return_value=scheduler))
+    engine = Mock()
+    monkeypatch.setattr(areal.engine, "RemotevLLMEngine", engine)
+    original = copy.deepcopy(pd_eval_config.rollout)
+
+    evaluation.validate_eval_config(pd_eval_config, [_task()])
+    controller, actual_scheduler, args = evaluation.create_controller(pd_eval_config)
+
+    assert controller is engine.as_controller.return_value
+    assert actual_scheduler is scheduler
+    for role, tp, kv_role in (
+        ("prefill", 4, "kv_producer"),
+        ("decode", 2, "kv_consumer"),
+    ):
+        assert args[role]["tensor_parallel_size"] == tp
+        assert args[role]["data_parallel_size"] == 2
+        assert args[role]["model"] == pd_eval_config.vllm.model
+        assert args[role]["load_format"] != "dummy"
+        assert args[role]["kv_transfer_config"]["kv_role"] == kv_role
+    assert pd_eval_config.rollout == original
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_pd_eval_rejects_dummy_weights_in_either_pool(pd_eval_config, role):
+    """A pool override must not silently replace the checkpoint with random weights."""
+    getattr(pd_eval_config.rollout.pd, role).vllm["load_format"] = "dummy"
+    with pytest.raises(ValueError, match="checkpoint weights"):
+        evaluation.validate_eval_config(pd_eval_config, [_task()])
+
+
 @pytest.fixture
 def runtime(eval_config, tmp_path, monkeypatch):
     from areal.utils import hf_utils, seeding
@@ -173,6 +227,25 @@ def runtime(eval_config, tmp_path, monkeypatch):
     return controller, scheduler, groups
 
 
+def test_pd_eval_sweep_initializes_both_pools(pd_eval_config, runtime, monkeypatch):
+    """The real sweep passes resolved P/D arguments to the existing controller."""
+    controller, scheduler, _ = runtime
+    args = evaluation.build_pd_server_args(pd_eval_config)
+    monkeypatch.setattr(
+        evaluation, "create_controller", lambda _: (controller, scheduler, args)
+    )
+
+    summary = evaluation.evaluate_checkpoint(
+        pd_eval_config, [_task(), _task("task-b")], {}
+    )
+
+    controller.initialize.assert_called_once_with(role="rollout", pd_server_args=args)
+    assert summary["num_attempts"] == 8
+    assert summary["pass_at_4"] == 0.5
+    controller.destroy.assert_called_once()
+    scheduler.delete_workers.assert_called_once()
+
+
 def test_eval_sweep_preserves_failed_slots_and_writes_checkpoint_metrics(
     eval_config, runtime, tmp_path
 ):
@@ -194,7 +267,7 @@ def test_eval_sweep_preserves_failed_slots_and_writes_checkpoint_metrics(
     assert summary["checkpoint"] == eval_config.vllm.model
     assert tasks == original
     controller.initialize.assert_called_once_with(
-        role="eval-rollout", server_args={"model": "checkpoint"}
+        role="rollout", server_args={"model": "checkpoint"}
     )
     controller.start_proxy.assert_called_once()
     controller.wait.assert_called_once_with(2, timeout=None)
