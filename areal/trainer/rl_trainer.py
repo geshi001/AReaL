@@ -876,7 +876,10 @@ class PPOTrainer:
 
             if self._should_offload_actor:
                 self._onload_model(self.actor, role="actor")
-            if config.actor.should_compute_prox_logp():
+            # A critic consumes the same prefiltered batch as the actor.
+            if config.actor.should_compute_prox_logp() or (
+                self.critic is not None and config.actor.uses_training_logprob_filter()
+            ):
                 with (
                     stats_tracker.record_timing("recompute_logp"),
                     perf_tracer.trace_scope(

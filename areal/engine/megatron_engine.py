@@ -2226,6 +2226,15 @@ class MegatronEngine(TrainEngine):
         # Step 1: Prepare micro-batches
         mb_list = self._prepare_mb_list(input_batched).to(self.device)
 
+        # Only this actor loss discovers its denominator during the forward.
+        filtered_token_counts = (
+            []
+            if getattr(self.config, "seq_logprob_error_threshold", None) is not None
+            and self.config.uses_training_logprob_filter()
+            and input_batched.get("prox_logp") is None
+            else None
+        )
+
         # Loss metadata is replicated across CP. One DP+CP reduction provides
         # both the manual loss denominator and the physical-token multiplier.
         total_loss_weight, total_tokens = self._compute_loss_totals(
@@ -2240,6 +2249,12 @@ class MegatronEngine(TrainEngine):
         # that does not explicitly enable calculate_per_token_loss.
         model_config = get_model_config(self.model[0])
         per_token_loss = model_config.calculate_per_token_loss
+        if filtered_token_counts is not None and (
+            model_config.moe_aux_loss_coeff or model_config.moe_z_loss_coeff
+        ):
+            raise ValueError(
+                "Training-forward logprob filtering requires no MoE auxiliary losses"
+            )
 
         mtp_batch = None
         if self.mcore_config.enable_mtp_training:
@@ -2301,6 +2316,7 @@ class MegatronEngine(TrainEngine):
                 total_loss_weight,
                 loss_multiplier=loss_multiplier,
                 per_token_loss=per_token_loss,
+                filtered_token_counts=filtered_token_counts,
             )
 
         # Step 3: Forward-backward using Megatron's pipeline function.
@@ -2309,6 +2325,28 @@ class MegatronEngine(TrainEngine):
             process_output,
             forward_only=False,
         )
+        if filtered_token_counts is not None:
+            # The loss runs on the last PP stage. CP copies carry the same full
+            # row counts, matching _compute_loss_totals' original count units.
+            effective_tokens = torch.zeros((), dtype=torch.int64, device=self.device)
+            if mpu.is_pipeline_last_stage(ignore_virtual=True):
+                effective_tokens = torch.stack(filtered_token_counts).sum()
+            dist.broadcast(
+                effective_tokens,
+                src=mpu.get_pipeline_model_parallel_last_rank(),
+                group=mpu.get_pipeline_model_parallel_group(),
+            )
+            dist.all_reduce(
+                effective_tokens,
+                group=mpu.get_data_parallel_group(with_context_parallel=True),
+            )
+            if not per_token_loss:
+                # F/B used the original denominator; correct it before clipping.
+                # The fast-path configuration excludes auxiliary/MTP losses.
+                scale = total_loss_weight / effective_tokens.clamp_min(1)
+                for model_chunk in self.model:
+                    model_chunk.scale_gradients(scale)
+            total_tokens = effective_tokens
         if total_tokens == 0:
             # Still run every row, but do not train on MoE auxiliary gradients
             # when the entire optimizer minibatch has been filtered out.
@@ -4220,11 +4258,14 @@ class MegatronEngine(TrainEngine):
         total_loss_weight: torch.Tensor | None,
         loss_multiplier: float | torch.Tensor = 1.0,
         per_token_loss: bool = False,
+        filtered_token_counts: list[torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         local_weight = loss_weight_fn(inputs)
         if per_token_loss:
             token_count = self._per_token_count(inputs, local_weight)
         if local_weight == 0:
+            if filtered_token_counts is not None:
+                filtered_token_counts.append(local_weight.detach().long())
             connected_output = (
                 output.logprobs if isinstance(output, ChunkedLMHeadOutput) else output
             )
@@ -4385,6 +4426,13 @@ class MegatronEngine(TrainEngine):
         else:
             values = output.squeeze(-1)
             loss = loss_fn(values, inputs)
+
+        if isinstance(loss, tuple):
+            # Deferred token-mean losses return their post-filter denominator.
+            loss, local_weight = loss
+            token_count = local_weight
+        if filtered_token_counts is not None:
+            filtered_token_counts.append(local_weight.detach().long())
 
         if per_token_loss:
             return self._build_per_token_loss_output(
