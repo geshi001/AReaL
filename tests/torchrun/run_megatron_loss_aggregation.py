@@ -48,6 +48,7 @@ from tests.test_megatron_loss_normalization import (
     _MicroBatches,
 )
 
+from areal.api.cli_args import RejectionSamplingConfig
 from areal.engine.core.train_engine import compute_total_loss_weight
 from areal.engine.megatron_utils.packed_context_parallel import (
     reassemble_cp_packed_logprobs,
@@ -55,17 +56,23 @@ from areal.engine.megatron_utils.packed_context_parallel import (
 )
 from areal.infra.platforms import current_platform
 from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
+from areal.trainer.ppo.actor import grpo_loss_fn
 from areal.trainer.ppo.loss_reduction import prepare_policy_gradient_batch
+from areal.utils import stats_tracker
 from areal.utils.data import pack_tensor_dict, split_training_batch_into_microbatches
 from areal.utils.functional.loss_aggregation import PolicyGradientReduction
 
 
 class _TinyModel(MegatronModule):
-    def __init__(self, config):
+    def __init__(self, config, auxiliary=True):
         super().__init__(config=config)
         device = current_platform.device_type
         self.theta = torch.nn.Parameter(torch.linspace(-0.2, 0.6, 128, device=device))
-        self.aux_theta = torch.nn.Parameter(torch.tensor(0.3, device=device))
+        self.aux_theta = torch.nn.Parameter(
+            torch.tensor(0.3, device=device), requires_grad=auxiliary
+        )
+        self.auxiliary = auxiliary
+        self.forwards = 0
         self.model_type = ModelType.encoder_or_decoder
         self.share_embeddings_and_output_weights = False
 
@@ -73,6 +80,7 @@ class _TinyModel(MegatronModule):
         pass
 
     def forward(self, batch):
+        self.forwards += 1
         cu_seqlens = batch["cu_seqlens"]
         device = self.theta.device
         indices = torch.tensor(batch["rows"], device=device)[:, None] * 16
@@ -83,8 +91,10 @@ class _TinyModel(MegatronModule):
         )
         # Match the per-token router protocol: inject token-summed auxiliary loss
         # before CP gather; its backward seed is independent of main-loss weights.
-        aux = 0.25 * self.aux_theta.square() * local_mask.count_nonzero()
-        local_output = MoEAuxLossAutoScaler.apply(self.theta[local_indices], aux)
+        local_output = self.theta[local_indices]
+        if self.auxiliary:
+            aux = 0.25 * self.aux_theta.square() * local_mask.count_nonzero()
+            local_output = MoEAuxLossAutoScaler.apply(local_output, aux)
         return reassemble_cp_packed_logprobs(local_output, cu_seqlens).unsqueeze(-1)
 
 
@@ -134,6 +144,7 @@ def prepare_optimizer_step(data, mode, optimizer_step, split):
 
 
 def run_case(mode, per_token, split, scenario, check, prepared=False, optimizer_step=0):
+    deferred = check == "reuse-filter"
     config = TransformerConfig(
         num_layers=1,
         hidden_size=8,
@@ -151,12 +162,27 @@ def run_case(mode, per_token, split, scenario, check, prepared=False, optimizer_
             average_in_collective=False,
             grad_reduce_in_fp32=True,
         ),
-        module=_TinyModel(config),
+        module=_TinyModel(config, auxiliary=not deferred),
     )
     config.finalize_model_grads_func = finalize_model_grads
     config.grad_scale_func = lambda loss: loss
     reduction = PolicyGradientReduction(mode)
-    data = make_loss_data(mode, scenario, current_platform.device_type)
+    data = make_loss_data(
+        mode, "ragged" if deferred else scenario, current_platform.device_type
+    )
+    if deferred:
+        differences = torch.tensor(
+            [0.0, 1.0, 0.0, 0.01, 0.0, 1.0, 0.01, 0.0],
+            device=current_platform.device_type,
+        )
+        if scenario == "empty-rank":
+            differences[1::2] = 2.0
+        elif scenario == "empty-all":
+            differences.fill_(2.0)
+        data["logprobs"] = (
+            model.module.theta.detach().reshape(8, 16) - differences[:, None]
+        )
+        data["advantages"] = data["targets"]
     if prepared:
         batches, loss_step, global_rows, n_steps = prepare_optimizer_step(
             data, mode, optimizer_step, split
@@ -182,10 +208,15 @@ def run_case(mode, per_token, split, scenario, check, prepared=False, optimizer_
         _ensure_ready=lambda: None,
         optimizer_zero_grad=model.zero_grad_buffer,
         optimizer_step=lambda: {},
-        _normalize_batch_input=lambda data: (data, None),
-        _prepare_mb_list=lambda data: data,
+        _normalize_batch_input=lambda data: ({}, None) if deferred else (data, None),
+        _prepare_mb_list=lambda data: batches,
         model=[model],
-        config=SimpleNamespace(is_critic=True, loss_aggregation=mode),
+        config=SimpleNamespace(
+            is_critic=True,
+            loss_aggregation=mode,
+            seq_logprob_error_threshold=2.0 if deferred else None,
+            uses_training_logprob_filter=lambda: deferred,
+        ),
         enable_tree_training=False,
         device=current_platform.device_type,
     )
@@ -219,15 +250,53 @@ def run_case(mode, per_token, split, scenario, check, prepared=False, optimizer_
         )
 
     engine.forward_backward_batch = forward_backward
+
+    def loss_fn(values, batch):
+        if not deferred:
+            return aggregate_test_loss(
+                values, batch, loss_step if prepared else reduction
+            )
+        with stats_tracker.scope("update"):
+            return grpo_loss_fn(
+                values,
+                torch.zeros_like(values),
+                batch,
+                eps_clip=0.2,
+                eps_clip_higher=0.28,
+                c_clip=None,
+                use_decoupled_loss=True,
+                prox_logp_method="reuse",
+                seq_logprob_error_threshold=2.0,
+                rejection_sampling=RejectionSamplingConfig(
+                    level="sequence",
+                    action="mask",
+                    metric="ratio",
+                    lower=0.999,
+                    upper=1.002,
+                ),
+                importance_sampling=RejectionSamplingConfig(
+                    level="token",
+                    action="clamp",
+                    metric="ratio",
+                    upper=1e30,
+                ),
+            )
+
     train(
         engine,
         batches,
-        lambda values, batch: aggregate_test_loss(
-            values, batch, loss_step if prepared else reduction
-        ),
+        loss_fn,
         (loss_step if prepared else reduction).normalizer_fn,
     )
-    if check == "main":
+    if deferred:
+        eligible = data["loss_mask"] & (differences[:, None].exp() <= 2.0)
+        numerator = eligible & (differences[:, None].exp() <= 1.002)
+        expected = torch.where(
+            numerator, -differences[:, None].exp() * data["advantages"], 0.0
+        ).flatten() / eligible.count_nonzero().clamp_min(1)
+        actual = model.module.theta.main_grad.detach()
+        assert model.module.forwards == len(batches)
+    elif check == "main":
         theta = model.module.theta.detach().clone().reshape(8, 16).requires_grad_()
         oracle_data = data
         multiplier = 1
@@ -332,7 +401,9 @@ def check_unequal_rank_schedule(mode):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cp-size", type=int, required=True)
-    parser.add_argument("--check", choices=("main", "auxiliary"), required=True)
+    parser.add_argument(
+        "--check", choices=("main", "auxiliary", "reuse-filter"), required=True
+    )
     parser.add_argument("--prepared", action="store_true")
     args = parser.parse_args()
     current_platform.set_device(int(os.environ["LOCAL_RANK"]))
@@ -350,12 +421,18 @@ def main():
                 check_unequal_rank_schedule(mode)
         failed = []
         for mode in (
-            ("seq-mean", "traj-mean", "prompt-mean") if args.prepared else MEAN_MODES
+            ("token-mean",)
+            if args.check == "reuse-filter"
+            else ("seq-mean", "traj-mean", "prompt-mean")
+            if args.prepared
+            else MEAN_MODES
         ):
-            for per_token in (False, True) if args.check == "main" else (True,):
+            for per_token in (False, True) if args.check != "auxiliary" else (True,):
                 for split in (False, True):
                     for scenario in (
-                        ("ragged", "empty-unit", "filtered")
+                        ("ragged", "empty-rank", "empty-all")
+                        if args.check == "reuse-filter"
+                        else ("ragged", "empty-unit", "filtered")
                         if args.prepared
                         else ("ragged", "filtered")
                     ):

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -5,6 +6,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.distributed.fake_pg import FakeStore
+
+from tests.test_megatron_bridge_config import _load_function
 
 from areal.api.cli_args import (
     MicroBatchSpec,
@@ -14,10 +17,17 @@ from areal.api.cli_args import (
 )
 from areal.engine.core.train_engine import compute_total_loss_weight
 from areal.trainer.ppo import actor as actor_module
-from areal.trainer.ppo.actor import PPOActor, _resolve_proximal_logp
+from areal.trainer.ppo.actor import (
+    PPOActor,
+    _resolve_proximal_logp,
+    _sequence_logprob_error_mask,
+    grpo_loss_fn,
+)
 from areal.trainer.ppo.loss_reduction import prepare_policy_gradient_batch
+from areal.utils import stats_tracker
 from areal.utils.data import MicroBatchList, Normalization
 from areal.utils.functional import ppo_actor_loss_fn
+from areal.utils.stats_tracker import DistributedStatsTracker
 
 
 @pytest.fixture
@@ -159,7 +169,7 @@ def test_sequence_error_with_reuse_keeps_ratio_one_and_correction_gradient():
 
 @pytest.mark.parametrize("method", ["reuse", "recompute", "loglinear", "metrics"])
 def test_sequence_error_requires_recomputation_for_every_proximal_method(method):
-    """Filtering always uses a real pre-update policy logprob forward."""
+    """Other backends retain the original independent error-filter forward."""
     config = PPOActorConfig(
         backend="fsdp:d1",
         use_decoupled_loss=True,
@@ -168,6 +178,267 @@ def test_sequence_error_requires_recomputation_for_every_proximal_method(method)
         seq_logprob_error_threshold=2.0,
     )
     assert config.should_compute_prox_logp()
+
+
+def _reuse_error_config(**overrides):
+    values = dict(
+        backend="megatron:d1p1t1",
+        use_decoupled_loss=True,
+        prox_logp_method="reuse",
+        loss_aggregation="token-mean",
+        disable_dropout=True,
+        ppo_n_minibatches=1,
+        seq_logprob_error_threshold=2.0,
+        kl_ctl=0.0,
+    )
+    values.update(overrides)
+    return PPOActorConfig(**values)
+
+
+def test_megatron_reuse_error_filter_skips_independent_forward():
+    """A training-forward gate needs no prox_logp tensor or inference call."""
+    config = _reuse_error_config()
+    batch = _rollout_batch(torch.zeros(2, 3))
+    batch.pop("prox_logp")
+    actor = PPOActor(config, MagicMock())
+
+    result = actor.compute_advantages([batch])[0]
+
+    assert config.uses_training_logprob_filter()
+    assert not config.should_compute_prox_logp()
+    assert "prox_logp" not in result
+    actor.engine.forward.assert_not_called()
+    torch.testing.assert_close(
+        result["loss_mask"].sum(), torch.tensor(6.0), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "backend",
+        "mode",
+        "method",
+        "kl",
+        "adv",
+        "mtp",
+        "aux",
+        "z_loss",
+        "tree",
+        "dropout",
+    ],
+)
+def test_unsupported_error_filter_config_retains_recompute(change):
+    """Configurations needing prefiltered statistics/auxiliary masks fall back."""
+    config = _reuse_error_config()
+    if change == "backend":
+        config.backend = "fsdp:d1"
+    elif change == "mode":
+        config.loss_aggregation = "prompt-mean"
+    elif change == "method":
+        config.prox_logp_method = "recompute"
+    elif change == "kl":
+        config.kl_ctl = 0.1
+    elif change == "adv":
+        config.adv_norm = NormConfig()
+    elif change == "mtp":
+        config.megatron.enable_mtp_training = True
+    elif change == "aux":
+        config.mindspeed.moe_aux_loss_coeff = 0.01
+    elif change == "z_loss":
+        config.megatron.moe_z_loss_coeff = 0.01
+    elif change == "tree":
+        config.enable_tree_training = True
+    else:
+        config.disable_dropout = False
+    assert not config.uses_training_logprob_filter()
+    assert config.should_compute_prox_logp()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("filter_all", [False, True])
+def test_training_forward_filter_matches_precomputed_loss_and_gradient(
+    packed, filter_all, monkeypatch
+):
+    """Match the old gate, LOO, RS denominator and token IS on the same policy."""
+    # This test compares numerical objectives, not tracker state across layouts.
+    for method in ("denominator", "stat", "stat_compact"):
+        monkeypatch.setattr(stats_tracker, method, MagicMock())
+    differences = (
+        torch.full((4, 3), 2.0)
+        if filter_all
+        else torch.tensor(
+            [[0.0, 0.0, 0.0], [1.0, -1.0, 0.0], [0.2, -0.2, 0.0], [0.01, 0.01, 0.01]]
+        )
+    )
+    norm = NormConfig(
+        mean_level="group",
+        mean_leave1out=True,
+        std_level="group",
+        std_leave1out=True,
+        group_size=4,
+        eps=1e-6,
+    )
+    source = _rollout_batch(differences)
+    logp = source["prox_logp"].clone()
+    reference_config = _reuse_error_config(backend="fsdp:d1", reward_norm=norm)
+    deferred_config = _reuse_error_config(reward_norm=norm)
+    reference = PPOActor(reference_config, MagicMock()).compute_advantages(
+        [{key: value.clone() for key, value in source.items()}]
+    )[0]
+    deferred = PPOActor(deferred_config, MagicMock()).compute_advantages(
+        [{key: value.clone() for key, value in source.items() if key != "prox_logp"}]
+    )[0]
+    if packed:
+        for batch in (reference, deferred):
+            for key, value in list(batch.items()):
+                if torch.is_tensor(value) and value.ndim == 2:
+                    batch[key] = value.flatten()
+            batch["cu_seqlens"] = torch.arange(5, dtype=torch.int32) * 6
+        logp = logp.flatten()
+    rs = RejectionSamplingConfig(
+        level="sequence", action="mask", metric="ratio", lower=0.999, upper=1.002
+    )
+    importance = RejectionSamplingConfig(
+        level="token", action="clamp", metric="ratio", upper=1e30
+    )
+    common = dict(
+        eps_clip=0.2,
+        eps_clip_higher=0.28,
+        c_clip=None,
+        use_decoupled_loss=True,
+        prox_logp_method="reuse",
+        rejection_sampling=rs,
+        importance_sampling=importance,
+    )
+    reference_logp = logp.clone().requires_grad_()
+    deferred_logp = logp.clone().requires_grad_()
+    reference_loss = grpo_loss_fn(
+        reference_logp, torch.zeros_like(logp), reference, **common
+    )
+    deferred_loss, count = grpo_loss_fn(
+        deferred_logp,
+        torch.zeros_like(logp),
+        deferred,
+        seq_logprob_error_threshold=2.0,
+        **common,
+    )
+    torch.testing.assert_close(deferred_loss, reference_loss, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(
+        count, reference["loss_mask"].count_nonzero(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        torch.autograd.grad(deferred_loss, deferred_logp)[0],
+        torch.autograd.grad(reference_loss, reference_logp)[0],
+        rtol=1e-6,
+        atol=1e-7,
+    )
+    # The RS-rejected fourth row remains in this count; the error-rejected second does not.
+    assert count == (0 if filter_all else 9)
+
+
+def test_packed_error_filter_matches_row_gate_at_threshold_and_empty_row():
+    """Packing keeps row boundaries, an inclusive threshold and original holes."""
+    batch = _rollout_batch(torch.full((3, 3), torch.log(torch.tensor(2.0))))
+    mask = torch.roll(batch["loss_mask"], -1, -1).bool()
+    mask[-1] = False
+    behavior = torch.roll(batch["logprobs"], -1, -1)
+    actual = _sequence_logprob_error_mask(
+        batch["prox_logp"].flatten(),
+        behavior.flatten(),
+        mask.flatten(),
+        2.0,
+        torch.arange(4, dtype=torch.int32) * 6,
+    )
+    torch.testing.assert_close(actual.reshape_as(mask), mask, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("method", ["recompute", "loglinear", "metrics"])
+def test_nonreuse_minibatches_share_one_prefilter_forward(
+    method, fake_dp_group, monkeypatch
+):
+    """The trainer computes one fixed gate before four optimizer minibatches."""
+    monkeypatch.setattr(
+        "areal.utils.data.current_platform",
+        SimpleNamespace(device_type="cpu", current_device=lambda: torch.device("cpu")),
+    )
+    tracker = DistributedStatsTracker()
+    for name in (
+        "denominator",
+        "stat",
+        "stat_compact",
+        "scalar",
+        "scope",
+        "disable_scope",
+    ):
+        monkeypatch.setattr(stats_tracker, name, getattr(tracker, name))
+    config = _reuse_error_config(prox_logp_method=method, ppo_n_minibatches=4)
+    batch = _rollout_batch(torch.tensor([[0.0] * 3, [2.0] * 3] * 4))
+    recomputed = batch.pop("prox_logp")
+    engine = MagicMock()
+    engine.forward.return_value = recomputed
+    engine.data_parallel_group = fake_dp_group
+    engine.device = "cpu"
+    engine.get_version.return_value = 0
+    actor = PPOActor(config, engine)
+    observed = []
+
+    def train_batch(data, loss_fn, loss_weight_fn):
+        assert loss_fn.keywords["seq_logprob_error_threshold"] is None
+        observed.append(data)
+        return {}
+
+    engine.train_batch.side_effect = train_batch
+    controller = MagicMock()
+    controller.compute_logp.side_effect = actor.compute_logp
+    controller.compute_advantages.side_effect = actor.compute_advantages
+    controller.ppo_update.side_effect = actor.ppo_update
+    controller.prepare_batch.return_value = [batch]
+    trainer = MagicMock()
+    trainer.config = SimpleNamespace(
+        actor=config,
+        total_train_epochs=1,
+        total_train_steps=None,
+        memory_profiler=None,
+        dynamic_bs=False,
+        gconfig=SimpleNamespace(n_samples=4),
+    )
+    trainer.actor = controller
+    trainer.recover_info = trainer.critic = trainer.ref = None
+    trainer.teachers = []
+    trainer.train_dataloader = [None]
+    trainer._requires_proxy_workflow.return_value = False
+    trainer._pd_weight_update_metas = []
+    trainer.weight_update_meta.with_version.return_value.colocate_mode = False
+    for role in ("actor", "critic", "ref", "teacher", "rollout"):
+        setattr(trainer, f"_should_offload_{role}", False)
+    no_scope = SimpleNamespace(
+        record_timing=lambda *args: nullcontext(),
+        trace_scope=lambda *args, **kwargs: nullcontext(),
+    )
+    train = _load_function(
+        "areal/trainer/rl_trainer.py",
+        "train",
+        {
+            "stats_tracker": no_scope,
+            "perf_tracer": no_scope,
+            "Category": MagicMock(),
+            "is_single_controller": lambda: False,
+        },
+    )
+
+    train(trainer, workflow=object())
+
+    assert config.should_compute_prox_logp()
+    controller.compute_logp.assert_called_once()
+    engine.forward.assert_called_once()
+    assert len(observed) == 4
+    masks = torch.cat([data["loss_mask"] for data in observed])
+    assert sorted(masks.sum(-1).tolist()) == [0.0] * 4 + [3.0] * 4
+    # Filtering occurs once against the pre-update policy, not each updated minibatch.
+    assert all(data.get("prox_logp") is not None for data in observed) == (
+        method != "loglinear"
+    )
 
 
 def test_sequence_error_preserves_loglinear_proximal_approximation():
