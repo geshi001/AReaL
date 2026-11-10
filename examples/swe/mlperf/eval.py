@@ -29,6 +29,12 @@ from areal.api.cli_args import (
     to_structured_cfg,
     vLLMConfig,
 )
+from areal.infra.pd import (
+    build_pd_server_args,
+    pool_vllm_config,
+    rollout_backend,
+    validate_pd,
+)
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.utils.concurrent import run_async_task
 from areal.utils import logging
@@ -43,12 +49,19 @@ def validate_eval_config(
     """Reject settings that require a training actor or uninitialized weights."""
     validate_proxy_config(config, evaluation_only=True)
     validate_validation_config(config, tasks, evaluation_only=True)
-    allocation = ModelAllocation.from_str(config.rollout.backend, name="rollout")
+    validate_pd(config, training=False)
+    allocation = ModelAllocation.from_str(
+        rollout_backend(config.rollout), name="rollout"
+    )
     if allocation.backend != "vllm":
         raise ValueError("Standalone MLPerf evaluation currently requires vllm")
-    if (
-        config.rollout.initial_weight_source != "checkpoint"
-        or config.vllm.load_format == "dummy"
+    runtimes = (
+        [pool_vllm_config(config, role) for role in ("prefill", "decode")]
+        if config.rollout.pd is not None
+        else [config.vllm]
+    )
+    if config.rollout.initial_weight_source != "checkpoint" or any(
+        runtime.load_format == "dummy" for runtime in runtimes
     ):
         raise ValueError(
             "Standalone evaluation requires checkpoint weights, not actor or dummy weights"
@@ -83,12 +96,15 @@ def create_controller(config: MLPerfSWEEvalConfig):
     rollout.dump_to_file = False
     rollout.check_trajectory_format = False
     rollout.agent.engine_max_tokens = config.eval_gconfig.max_tokens
-    allocation = ModelAllocation.from_str(rollout.backend, name="rollout")
-    server_args = vLLMConfig.build_args(
-        vllm_config=config.vllm,
-        tp_size=allocation.parallel.tp_size,
-        pp_size=allocation.parallel.pp_size,
-    )
+    if rollout.pd is not None:
+        server_args = build_pd_server_args(config)
+    else:
+        allocation = ModelAllocation.from_str(rollout.backend, name="rollout")
+        server_args = vLLMConfig.build_args(
+            vllm_config=config.vllm,
+            tp_size=allocation.parallel.tp_size,
+            pp_size=allocation.parallel.pp_size,
+        )
     scheduler = scheduler_cls(exp_config=config)
     try:
         controller = RemotevLLMEngine.as_controller(rollout, scheduler)
@@ -192,7 +208,10 @@ def evaluate_checkpoint(
             fallback = tokenizer.eos_token_id
         controller, scheduler, server_args = create_controller(config)
         try:
-            controller.initialize(role="eval-rollout", server_args=server_args)
+            if config.rollout.pd is not None:
+                controller.initialize(role="rollout", pd_server_args=server_args)
+            else:
+                controller.initialize(role="rollout", server_args=server_args)
             controller.start_proxy()
             summary = run_validation_sweep(
                 controller,
