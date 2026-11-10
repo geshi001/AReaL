@@ -329,6 +329,7 @@ def test_train_negative_weight_batch_is_rejected(per_token):
         optimizer_zero_grad=lambda: None,
         _normalize_batch_input=lambda inputs: (inputs, None),
         _prepare_mb_list=lambda inputs: _MicroBatches([{"weight": torch.tensor(-1)}]),
+        config=SimpleNamespace(is_critic=True),
         model=[
             SimpleNamespace(config=SimpleNamespace(calculate_per_token_loss=per_token))
         ],
@@ -381,6 +382,7 @@ def test_train_all_masked_rank_clears_gradients_only_when_globally_empty(
         optimizer_zero_grad=lambda: calls.append("zero_grad"),
         _normalize_batch_input=lambda inputs: (inputs, None),
         _prepare_mb_list=lambda inputs: batches,
+        config=SimpleNamespace(is_critic=True),
         model=[
             SimpleNamespace(config=SimpleNamespace(calculate_per_token_loss=per_token))
         ],
@@ -666,4 +668,183 @@ def test_mtp_scale_uses_physical_tokens_with_sequence_loss(cp_size, vpp_size):
     # Three valid two-token-ahead targets, normalized by five physical tokens.
     torch.testing.assert_close(
         captured[0]["batch"]["scale"], torch.tensor(5.0 / 3), rtol=1e-6, atol=1e-7
+    )
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("filter_all", [False, True])
+def test_deferred_token_counts_preserve_global_gradient(per_token, split, filter_all):
+    """Late counts exclude error rejections, not RS, across unequal microbatches."""
+    from areal.utils.functional.loss_aggregation import PolicyGradientReduction
+
+    parameter = torch.linspace(0.2, 0.8, 12, dtype=torch.float64, requires_grad=True)
+    mask = torch.tensor([[1, 1, 0, 0], [1, 1, 1, 1], [0, 1, 1, 1]], dtype=torch.bool)
+    eligible = mask.clone()
+    eligible[1] = False
+    if filter_all:
+        eligible.zero_()
+    numerator = eligible.clone()
+    numerator[2] = False  # RS excludes this row's numerator, but not its count.
+    values = parameter.reshape_as(mask)
+    oracle = torch.where(
+        numerator, values.square(), 0
+    ).sum() / eligible.count_nonzero().clamp_min(1)
+    expected = torch.autograd.grad(oracle, parameter)[0]
+    partitions = [[0], [1], [2]] if split else [[0, 1, 2]]
+    batches = _MicroBatches(
+        {
+            "loss_mask": mask[rows],
+            "eligible": eligible[rows],
+            "numerator": numerator[rows],
+            "rows": rows,
+        }
+        for rows in partitions
+    )
+    namespace = {
+        "torch": torch,
+        "dist": SimpleNamespace(
+            all_reduce=lambda *a, **kw: None, broadcast=lambda *a, **kw: None
+        ),
+        "get_model_config": lambda model: model.config,
+        "mpu": SimpleNamespace(
+            get_data_parallel_group=lambda **kw: None,
+            get_data_parallel_world_size=lambda: 1,
+            get_context_parallel_world_size=lambda: 1,
+            get_context_parallel_rank=lambda: 0,
+            is_pipeline_last_stage=lambda **kw: True,
+            get_pipeline_model_parallel_last_rank=lambda: 0,
+            get_pipeline_model_parallel_group=lambda: None,
+        ),
+    }
+    train = _load_function(ENGINE_SOURCE, "train_batch", namespace)
+    compute = _load_function(ENGINE_SOURCE, "_compute_logprobs_and_loss", namespace)
+    build = _load_function(ENGINE_SOURCE, "_build_per_token_loss_output", namespace)
+
+    def zero_grad():
+        if parameter.grad is not None:
+            parameter.grad.zero_()
+
+    def scale_gradients(scale):
+        parameter.grad.mul_(scale)
+
+    engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(enable_mtp_training=False),
+        _ensure_ready=lambda: None,
+        optimizer_zero_grad=zero_grad,
+        optimizer_step=lambda: {},
+        _normalize_batch_input=lambda inputs: ({}, None),
+        _prepare_mb_list=lambda inputs: batches,
+        model=[
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    calculate_per_token_loss=per_token,
+                    moe_aux_loss_coeff=0.0,
+                    moe_z_loss_coeff=None,
+                ),
+                scale_gradients=scale_gradients,
+            )
+        ],
+        config=SimpleNamespace(
+            is_critic=True,
+            seq_logprob_error_threshold=2.0,
+            uses_training_logprob_filter=lambda: True,
+        ),
+        enable_tree_training=False,
+        device="cpu",
+    )
+    _bind_per_token_loss_methods(engine, namespace)
+    engine._compute_logprobs_and_loss = functools.partial(compute, engine)
+    engine._build_per_token_loss_output = functools.partial(build, engine)
+    forwards = []
+
+    def forward_backward(microbatches, process_output, forward_only):
+        assert not forward_only
+        counts = []
+        for batch in microbatches:
+            forwards.append(batch["rows"])
+            output = parameter.reshape_as(mask)[batch["rows"]].unsqueeze(-1)
+            result = process_output(output, batch)
+            if per_token:
+                loss, count = result
+                counts.append(count)
+                loss.backward()
+            else:
+                # Reproduce MCore's manual-path division by microbatch count.
+                (result / len(microbatches)).backward()
+        if per_token:
+            parameter.grad.div_(torch.stack(counts).sum().clamp_min(1))
+
+    engine.forward_backward_batch = forward_backward
+
+    def loss_fn(output, batch):
+        count = batch["eligible"].count_nonzero()
+        loss = torch.where(
+            batch["numerator"], output.square(), 0
+        ).sum() / count.clamp_min(1)
+        return loss, count
+
+    train(engine, {}, loss_fn, PolicyGradientReduction().normalizer_fn)
+
+    assert forwards == partitions  # Exactly one training forward per microbatch.
+    torch.testing.assert_close(parameter.grad, expected, rtol=1e-7, atol=1e-8)
+
+
+@pytest.mark.parametrize("effective_count", [0, 5])
+def test_deferred_count_reaches_nonlast_pipeline_stage(effective_count):
+    """Stages without a loss callback use the last stage's count before stepping."""
+    parameter = torch.tensor(1.0, requires_grad=True)
+    broadcasts = []
+
+    def broadcast(tensor, src, group):
+        broadcasts.append((src, group))
+        tensor.fill_(effective_count)
+
+    namespace = {
+        "torch": torch,
+        "dist": SimpleNamespace(broadcast=broadcast, all_reduce=lambda *a, **kw: None),
+        "get_model_config": lambda model: model.config,
+        "mpu": SimpleNamespace(
+            get_data_parallel_group=lambda **kw: None,
+            get_data_parallel_world_size=lambda: 1,
+            is_pipeline_last_stage=lambda **kw: False,
+            get_pipeline_model_parallel_last_rank=lambda: 7,
+            get_pipeline_model_parallel_group=lambda: "pp-group",
+        ),
+    }
+    train = _load_function(ENGINE_SOURCE, "train_batch", namespace)
+    engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(enable_mtp_training=False),
+        _ensure_ready=lambda: None,
+        optimizer_zero_grad=lambda: setattr(
+            parameter, "grad", torch.zeros_like(parameter)
+        ),
+        optimizer_step=lambda: {},
+        _normalize_batch_input=lambda data: ({}, None),
+        _prepare_mb_list=lambda data: _MicroBatches([{}]),
+        _compute_loss_totals=lambda *a: (torch.tensor(10.0), torch.tensor(10.0)),
+        forward_backward_batch=lambda *a, **kw: setattr(
+            parameter, "grad", torch.tensor(2.0)
+        ),
+        model=[
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    calculate_per_token_loss=False,
+                    moe_aux_loss_coeff=0.0,
+                    moe_z_loss_coeff=None,
+                ),
+                scale_gradients=lambda scale: parameter.grad.mul_(scale),
+            )
+        ],
+        config=SimpleNamespace(
+            seq_logprob_error_threshold=2.0, uses_training_logprob_filter=lambda: True
+        ),
+        device="cpu",
+    )
+
+    train(engine, {}, None, None)
+
+    assert broadcasts == [(7, "pp-group")]
+    torch.testing.assert_close(
+        parameter.grad, torch.tensor(4.0 if effective_count else 0.0), rtol=0, atol=0
     )
