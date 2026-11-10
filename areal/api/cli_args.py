@@ -1834,8 +1834,8 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={
             "help": "Mask whole sequences whose mean exp(abs(recomputed logp - "
             "generation logp)) over generated tokens exceeds this positive finite "
-            "threshold. None disables masking. Requires a logprob forward pass "
-            "even with prox_logp_method='reuse'; the PPO ratio still uses reuse."
+            "threshold. None disables masking. The supported Megatron reuse/"
+            "token-mean path uses the training forward; other paths recompute logp."
         },
     )
     use_decoupled_loss: bool = field(
@@ -1933,6 +1933,27 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={"help": "Maximum number of new tokens to generate"},
     )
 
+    def uses_training_logprob_filter(self) -> bool:
+        """Defer the error mask to a single-update, auxiliary-free Megatron loss."""
+        return (
+            self.seq_logprob_error_threshold is not None
+            and self.backend.startswith("megatron:")
+            and self.prox_logp_method == "reuse"
+            and self.loss_aggregation == "token-mean"
+            and self.disable_dropout
+            and not self.enable_tree_training
+            and self.kl_ctl == 0.0
+            and (
+                self.adv_norm is None
+                or (
+                    self.adv_norm.mean_level is None and self.adv_norm.std_level is None
+                )
+            )
+            and not self.megatron.enable_mtp_training
+            and not self.megatron.moe_z_loss_coeff
+            and self.mindspeed.moe_aux_loss_coeff == 0.0
+        )
+
     def should_compute_prox_logp(self) -> bool:
         """Determine if forward pass is needed for proximal log-probabilities.
 
@@ -1943,7 +1964,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         method = ProxLogpMethod(self.prox_logp_method)
         return (
-            self.seq_logprob_error_threshold is not None
+            (
+                self.seq_logprob_error_threshold is not None
+                and not self.uses_training_logprob_filter()
+            )
             or (self.use_decoupled_loss and not method.skips_forward_pass())
             or (not self.use_decoupled_loss and self.recompute_logprob)
         )

@@ -58,6 +58,41 @@ from areal.utils.stats_tracker import ReduceType
 logger = logging.getLogger("PPOActor")
 
 
+@torch.no_grad()
+def _sequence_logprob_error_mask(
+    recomputed_logp: torch.Tensor,
+    behavior_logp: torch.Tensor,
+    loss_mask: torch.Tensor,
+    threshold: float,
+    cu_seqlens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply the same whole-row error gate to padded or packed generated tokens."""
+    error = (
+        torch.where(
+            loss_mask.bool(),
+            (recomputed_logp.float() - behavior_logp.float()).abs(),
+            0.0,
+        ).exp()
+        * loss_mask
+    )
+    if loss_mask.ndim == 1:
+        if cu_seqlens is None:
+            raise ValueError("Packed sequence error filtering requires cu_seqlens")
+        row_ids = torch.arange(
+            cu_seqlens.numel() - 1, device=loss_mask.device
+        ).repeat_interleave(cu_seqlens.diff(), output_size=loss_mask.numel())
+        sums = error.new_zeros(cu_seqlens.numel() - 1).scatter_add_(0, row_ids, error)
+        counts = error.new_zeros(cu_seqlens.numel() - 1).scatter_add_(
+            0, row_ids, loss_mask.float()
+        )
+        keep = (sums / counts.clamp_min(1) <= threshold)[row_ids]
+    else:
+        keep = (error.sum(-1) / loss_mask.sum(-1).clamp_min(1) <= threshold).unsqueeze(
+            -1
+        )
+    return loss_mask * keep
+
+
 def _get_truncated_mask(data: dict[str, Any], seqlens: torch.Tensor) -> torch.Tensor:
     is_truncated = data.get("is_truncated")
     if is_truncated is None:
@@ -400,26 +435,24 @@ class PPOActor:
         loss_mask = data["loss_mask"].float()
         loss_mask = torch.roll(loss_mask, shifts=-1, dims=-1)
         behavior_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1)
-        if self.config.seq_logprob_error_threshold is not None:
+        if self.config.seq_logprob_error_threshold is not None and (
+            not self.config.uses_training_logprob_filter()
+            or data.get("prox_logp") is not None
+        ):
             recomputed_logp = data.get("prox_logp")
             if recomputed_logp is None:
                 raise ValueError(
                     "seq_logprob_error_threshold requires recomputed prox_logp."
                 )
             data["prompt_lens"] = data["attention_mask"].sum(-1) - loss_mask.sum(-1)
-            logp_error = torch.where(
-                loss_mask.bool(),
-                (recomputed_logp.float() - behavior_logp.float()).abs(),
-                0.0,
-            )
-            seq_error = (logp_error.exp() * loss_mask).sum(-1) / loss_mask.sum(
-                -1
-            ).clamp_min(1)
             # Filter before loss normalization, without dropping rewards from
             # the prompt group's baseline or changing the rollout group size.
-            loss_mask *= (
-                seq_error <= self.config.seq_logprob_error_threshold
-            ).unsqueeze(-1)
+            loss_mask = _sequence_logprob_error_mask(
+                recomputed_logp,
+                behavior_logp,
+                loss_mask,
+                self.config.seq_logprob_error_threshold,
+            )
             if (
                 self.config.use_decoupled_loss
                 and self.config.prox_logp_method == PROX_LOGP_METHOD_LOGLINEAR
@@ -699,6 +732,12 @@ class PPOActor:
                             sapo_tau_neg=self.config.sapo_tau_neg,
                             use_decoupled_loss=self.config.use_decoupled_loss,
                             pg_reduction=loss_step,
+                            seq_logprob_error_threshold=(
+                                self.config.seq_logprob_error_threshold
+                                if self.config.uses_training_logprob_filter()
+                                and data.get("prox_logp") is None
+                                else None
+                            ),
                         ),
                         loss_weight_fn=loss_step.normalizer_fn,
                     )
@@ -904,12 +943,23 @@ def grpo_loss_fn(
     vocab_max_logits: torch.Tensor | None = None,
     vocab_mean_logits: torch.Tensor | None = None,
     vocab_norm_logits: torch.Tensor | None = None,
-):
-    """Loss function for actor step, all inputs should be splitted into
-    pipeline micro batches, returns loss and logging stats."""
+    seq_logprob_error_threshold: float | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute a microbatch loss, optionally returning its post-filter token count."""
     old_logp = input_data["logprobs"]
     advantages = input_data["advantages"]
     denominator_mask = input_data["loss_mask"].bool()
+    filtered_token_count = None
+    if seq_logprob_error_threshold is not None:
+        denominator_mask = _sequence_logprob_error_mask(
+            logprobs.detach(),
+            old_logp,
+            denominator_mask,
+            seq_logprob_error_threshold,
+            input_data.get("cu_seqlens"),
+        ).bool()
+        # Count after error filtering, but before RS narrows only the numerator.
+        filtered_token_count = denominator_mask.count_nonzero()
     loss_mask = denominator_mask
     prox_logp_gt = input_data.get("prox_logp")  # Could be None if skipped
 
@@ -1157,7 +1207,7 @@ def grpo_loss_fn(
         compute_logp_mask=compute_logp_mask,
     )
 
-    return loss
+    return (loss, filtered_token_count) if filtered_token_count is not None else loss
 
 
 def mopd_pg_loss_fn(
