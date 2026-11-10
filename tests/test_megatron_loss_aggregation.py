@@ -383,3 +383,36 @@ def test_real_mcore_loss_aggregation_gradients(dp_size, cp_size, check, prepared
         check=True,
         timeout=240,
     )
+
+
+@pytest.mark.slow
+@pytest.mark.multi_gpu
+@pytest.mark.multi_npu
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_real_mcore_training_forward_filter(cp_size):
+    """Use actual MCore/DDP and CP communication to audit the deferred denominator."""
+    if current_platform.device_type not in ("cuda", "npu"):
+        pytest.skip("Requires CUDA or Ascend NPU")
+    if current_platform.device_count() < 2 * cp_size:
+        pytest.skip(f"Requires {2 * cp_size} accelerators")
+    root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join((str(root), env.get("PYTHONPATH", "")))
+    if current_platform.device_type == "cuda":
+        env["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc_per_node={2 * cp_size}",
+            "tests/torchrun/run_megatron_loss_aggregation.py",
+            f"--cp-size={cp_size}",
+            "--check=reuse-filter",
+        ],
+        env=env,
+        cwd=root,
+        check=True,
+        timeout=240,
+    )
