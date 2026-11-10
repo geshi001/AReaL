@@ -36,13 +36,20 @@ VALIDATION_TASK_INDEX = "__mlperf_validation_task_index"
 class MLPerfSWEWorkflow(RolloutWorkflow):
     """Keep failed attempt slots in training rewards and validation metrics."""
 
-    def __init__(self, agent_workflow: OpenAIProxyWorkflow, *, fallback_token_id: int):
+    def __init__(
+        self,
+        agent_workflow: OpenAIProxyWorkflow,
+        *,
+        fallback_token_id: int,
+        r3_shape: tuple[int, int] | None = None,
+    ):
         if not isinstance(agent_workflow, OpenAIProxyWorkflow):
             raise TypeError("MLPerf requires an OpenAIProxyWorkflow child")
         if type(fallback_token_id) is not int or fallback_token_id < 0:
             raise ValueError("fallback_token_id must be a nonnegative integer")
         self.agent_workflow = agent_workflow
         self.fallback_token_id = fallback_token_id
+        self.r3_shape = r3_shape
 
     @classmethod
     def _from_workflow_resolver(
@@ -50,10 +57,12 @@ class MLPerfSWEWorkflow(RolloutWorkflow):
         workflow_resolver: Callable[[Any, dict[str, Any]], RolloutWorkflow],
         agent_kwargs: dict[str, Any],
         fallback_token_id: int,
+        r3_shape: tuple[int, int] | None = None,
     ) -> MLPerfSWEWorkflow:
         return cls(
             workflow_resolver(AGENT_PATH, agent_kwargs),
             fallback_token_id=fallback_token_id,
+            r3_shape=r3_shape,
         )
 
     @classmethod
@@ -86,7 +95,7 @@ class MLPerfSWEWorkflow(RolloutWorkflow):
 
     def _failed_trajectory(self) -> dict[str, Any]:
         # Nonempty attention keeps packing/model forward valid; no token is a target.
-        return {
+        trajectory = {
             "input_ids": torch.full(
                 (1, 2), self.fallback_token_id, dtype=torch.int64, device="cpu"
             ),
@@ -99,6 +108,16 @@ class MLPerfSWEWorkflow(RolloutWorkflow):
             "begin_of_trajectory": torch.ones(1, dtype=torch.int32, device="cpu"),
             "rollout_rewards": [0.0],
         }
+        if self.r3_shape is not None:
+            trajectory["routed_experts"] = torch.zeros(
+                (1, 2, *self.r3_shape),
+                dtype=torch.uint8,
+                device="cpu",
+            )
+            trajectory["r3_routing_valid"] = torch.zeros(
+                1, dtype=torch.bool, device="cpu"
+            )
+        return trajectory
 
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
