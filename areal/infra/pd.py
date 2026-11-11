@@ -113,10 +113,8 @@ def validate_pd(config, *, training: bool) -> None:
             raise ValueError(f"PD {role}: allocation must match vLLM DP * TP * PP")
         if pp != 1:
             raise ValueError("PD currently requires PP=1 in both pools")
-        if runtime.speculative_config or runtime.kv_transfer_config:
-            raise ValueError(
-                "PD owns kv_transfer_config; speculative decoding is unsupported"
-            )
+        if runtime.kv_transfer_config:
+            raise ValueError("PD owns kv_transfer_config")
         cache_layouts.append((runtime.model, runtime.dtype))
     if cache_layouts[0] != cache_layouts[1]:
         raise ValueError("PD pools must share model and dtype")
