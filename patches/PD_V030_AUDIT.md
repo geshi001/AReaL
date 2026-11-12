@@ -39,7 +39,24 @@ patches are archived separately.
 - The cumulative Ascend patch is generated from `32c31d8ad` through `cc5c7d64d`; its
   regression tests remain in that reference-repository commit.
 
+## MTP level-2 sleep
+
+- `dd117ed8c` saves draft-model buffers before level-2 sleep, matching the upstream GPU
+  worker. Target and draft buffers are restored only on a weights wake, not on an
+  earlier KV-only wake.
+- Regression tests cover repeated staged wake cycles with and without a draft model; the
+  focused sleep/PD/GDN suite passes all 89 cases.
+- The cumulative patch includes this functional worker fix. Its tests stay in the
+  reference repository; no diagnostic logging is added.
+
 ## Generated deployment artifacts
+
+- `b26f2ad01` extends ordinary hybrid PD N-1 admission to MTP batches carrying positive
+  scheduled draft lengths. Native vLLM placeholder padding supplies the K+1 query width;
+  no RecomputeScheduler is used. Real prefills and unpadded tails retain eager
+  execution. Runner capture-key, GDN state metadata, DP padding and sleep-2 regressions
+  pass (91 tests). Temporary runtime validation logs are not in this commit or
+  deployment patch.
 
 ```bash
 git -C ref/vllm-v0.30.0 diff --binary ced6857afa HEAD -- vllm > patches/vllm.v0.30.0.patch
@@ -57,7 +74,8 @@ ownership fixes did not change the final source tree.
   including the same gate for AReaL's NPU warmup.
 - Keep native MoE reload finalization before PD warmup and request admission.
 - Use `enable_mtp_training: false`; the old `enable_mtp` field is no longer in the1102
-  config schema. Speculative decoding remains disabled.
+  config schema. PD speculative decoding can use actor-owned frozen MTP weights; draft
+  buffers survive level-2 sleep and N-1 consumers can reuse decode graphs.
 - The launcher entry uses the generated combined patches, not a second copy of
   image-default extensions or the obsolete content-parts patch.
 
