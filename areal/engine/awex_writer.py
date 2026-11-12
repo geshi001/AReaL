@@ -60,6 +60,47 @@ class AwexMegatronWriterAdapter:
         self.weights_exchange_writer = self._get_writer(self)
         self.weights_exchange_writer.initialize()
 
+    def get_frozen_hf_parameters(self, infer_conf):
+        """Distribute actor-owned frozen MTP tensors before Awex builds its plan."""
+        if not infer_conf.get("has_mtp", False):
+            return {}
+        import torch
+        import torch.distributed as dist
+        from awex.models.ascend.qwen3_5 import convert_frozen_mtp_weights
+
+        group = self._engine.cpu_group
+        partitions = None
+
+        def prepare_partitions():
+            nonlocal partitions
+            state = self._engine._frozen_mtp_state
+            if state is None:
+                raise ValueError("MTP rollout requires actor-owned frozen MTP weights")
+            weights = {
+                name: value
+                for shard in state.shards.values()
+                for name, value in shard.items()
+            }
+            converted = {}
+            for layout in infer_conf.get("layouts", [infer_conf]):
+                converted.update(
+                    convert_frozen_mtp_weights(weights, self.hf_config, layout)
+                )
+            partitions = [dict() for _ in range(dist.get_world_size(group))]
+            sizes = [0] * len(partitions)
+            for name, tensor in sorted(
+                converted.items(), key=lambda item: -item[1].nbytes
+            ):
+                owner = min(range(len(sizes)), key=sizes.__getitem__)
+                partitions[owner][name] = tensor
+                sizes[owner] += tensor.nbytes
+
+        self._engine._run_hf_rank_zero(prepare_partitions)
+        local = [None]
+        with torch.device("cpu"):
+            dist.scatter_object_list(local, partitions, group=group, group_src=0)
+        return local[0]
+
     def set_global_step(self, global_step: int) -> None:
         # Awex writer uses this for logging and synchronization metadata.
         self.global_step = global_step
