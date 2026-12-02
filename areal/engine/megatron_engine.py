@@ -1320,19 +1320,14 @@ class MegatronEngine(TrainEngine):
             rollout_engine=engine, train_engine=self
         )
 
-        if self.mcore_config.enable_mtp_training:
-            if meta.type == "awex":
-                raise ValueError(
-                    "AWEX does not exchange trained Qwen MTP weights; use disk or "
-                    "XCCL with use_bridge_for_update_weights=True."
-                )
-            if (
-                meta.type == "xccl"
-                and not self.mcore_config.use_bridge_for_update_weights
-            ):
-                raise ValueError(
-                    "MTP XCCL updates require use_bridge_for_update_weights=True"
-                )
+        if (
+            self.mcore_config.enable_mtp_training
+            and meta.type == "xccl"
+            and not self.mcore_config.use_bridge_for_update_weights
+        ):
+            raise ValueError(
+                "MTP XCCL updates require use_bridge_for_update_weights=True"
+            )
         if meta.type == "awex":
             if not meta.meta_server_addr:
                 raise ValueError("meta_server_addr must be set for awex weight update.")
