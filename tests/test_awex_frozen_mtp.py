@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
+from tests.test_megatron_bridge_config import _load_function
+
 from areal.engine.awex_writer import AwexMegatronWriterAdapter
 
 
@@ -18,6 +20,7 @@ def test_frozen_mtp_provider_distributes_current_actor_state(monkeypatch):
         }
     )
     engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(enable_mtp_training=False),
         cpu_group=object(),
         _frozen_mtp_state=state,
         _run_hf_rank_zero=lambda operation: operation(),
@@ -53,3 +56,37 @@ def test_frozen_mtp_provider_distributes_current_actor_state(monkeypatch):
     captured.clear()
     assert adapter.get_frozen_hf_parameters({"has_mtp": False}) == {}
     assert not captured
+
+
+def test_trained_mtp_provider_does_not_request_frozen_state():
+    adapter = AwexMegatronWriterAdapter.__new__(AwexMegatronWriterAdapter)
+    adapter._engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(enable_mtp_training=True)
+    )
+    assert adapter.get_frozen_hf_parameters({"has_mtp": True}) == {}
+
+
+def test_trained_mtp_connects_awex_writer():
+    writer = SimpleNamespace(initialize=lambda: None)
+    connect = _load_function(
+        "areal/engine/megatron_engine.py",
+        "connect_engine",
+        {
+            "DistRolloutCoordinator": lambda **kwargs: object(),
+            "AwexMegatronWriterAdapter": lambda *args: writer,
+            "current_platform": SimpleNamespace(synchronize=lambda: None),
+            "dist": SimpleNamespace(barrier=lambda **kwargs: None),
+        },
+    )
+    engine = SimpleNamespace(
+        rollout_engine=None,
+        mcore_config=SimpleNamespace(enable_mtp_training=True),
+        _awex_writers={},
+        cpu_group=object(),
+    )
+    meta = SimpleNamespace(type="awex", meta_server_addr="127.0.0.1:12345")
+    rollout = object()
+    connect(engine, rollout, meta)
+    assert engine.rollout_engine is rollout
+    assert engine.awex_writer is writer
+    assert engine._awex_writers[meta.meta_server_addr] is writer
