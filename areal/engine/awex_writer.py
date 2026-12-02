@@ -62,7 +62,9 @@ class AwexMegatronWriterAdapter:
 
     def get_frozen_hf_parameters(self, infer_conf):
         """Distribute actor-owned frozen MTP tensors before Awex builds its plan."""
-        if not infer_conf.get("has_mtp", False):
+        if self._engine.mcore_config.enable_mtp_training or not infer_conf.get(
+            "has_mtp", False
+        ):
             return {}
         import torch
         import torch.distributed as dist
