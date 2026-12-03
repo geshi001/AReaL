@@ -2014,7 +2014,7 @@ class PPOActorConfig(TrainEngineConfig):
     )
 
     def uses_training_logprob_filter(self) -> bool:
-        """Defer the error mask to a single-update, auxiliary-free Megatron loss."""
+        """Defer the error mask to a compatible single-update Megatron loss."""
         return (
             self.seq_logprob_error_threshold is not None
             and self.backend.startswith("megatron:")
@@ -2029,7 +2029,6 @@ class PPOActorConfig(TrainEngineConfig):
                     self.adv_norm.mean_level is None and self.adv_norm.std_level is None
                 )
             )
-            and not self.megatron.enable_mtp_training
             and not self.megatron.moe_z_loss_coeff
             and self.mindspeed.moe_aux_loss_coeff == 0.0
         )
