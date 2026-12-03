@@ -2257,6 +2257,7 @@ class MegatronEngine(TrainEngine):
         mtp_batch = None
         if self.mcore_config.enable_mtp_training:
             from areal.engine.megatron_utils.mtp import (
+                _DeferredMTPLoss,
                 mtp_backward_scale,
                 prepare_mtp_mask,
             )
@@ -2267,6 +2268,7 @@ class MegatronEngine(TrainEngine):
                 "metrics": torch.zeros(2, dtype=torch.float32, device=self.device),
             }
             target_counts = []
+            mtp_main_tokens = total_tokens
             for mb in mb_list:
                 mask = mb.padded_mb.get("loss_mask")
                 if mask is None or mask.shape != mb.padded_mb["input_ids"].shape:
@@ -2281,6 +2283,10 @@ class MegatronEngine(TrainEngine):
                     "mtp_loss_mask": mask,
                     "batch": mtp_batch,
                 }
+                if filtered_token_counts is not None:
+                    deferred = _DeferredMTPLoss(mtp_batch)
+                    mb.padded_mb["mtp_kwargs"]["deferred"] = deferred
+                    mb.orig_mb["_mtp_loss"] = deferred
                 target_counts.append(count)
             mtp_tokens = torch.stack(target_counts).sum()
             dist.all_reduce(mtp_tokens, group=mpu.get_data_parallel_group())
@@ -2340,7 +2346,7 @@ class MegatronEngine(TrainEngine):
             )
             if not per_token_loss:
                 # F/B used the original denominator; correct it before clipping.
-                # The fast-path configuration excludes auxiliary/MTP losses.
+                # MTP has an isolated denominator, corrected separately below.
                 scale = total_loss_weight / effective_tokens.clamp_min(1)
                 for model_chunk in self.model:
                     model_chunk.scale_gradients(scale)
@@ -2350,15 +2356,30 @@ class MegatronEngine(TrainEngine):
             # when the entire optimizer minibatch has been filtered out.
             self.optimizer_zero_grad()
 
-        # Step 4: Optimizer step
-        stats = self.optimizer_step()
-        stats["num_micro_batches"] = len(mb_list.mbs)
         if mtp_batch is not None:
             metrics = mtp_batch["metrics"]
             dist.all_reduce(
                 metrics, group=mpu.get_data_parallel_group(with_context_parallel=True)
             )
             dist.all_reduce(metrics, group=mpu.get_pipeline_model_parallel_group())
+            if filtered_token_counts is not None:
+                mtp_scale = (
+                    total_tokens.clamp_min(1)
+                    / mtp_main_tokens.clamp_min(1)
+                    * mtp_tokens
+                    / metrics[1].clamp_min(1)
+                )
+                for model_chunk in self.model:
+                    model = unwrap_to_gpt_model(model_chunk)
+                    if model.mtp_process:
+                        for parameter in model.mtp.parameters():
+                            if parameter.requires_grad:
+                                parameter.main_grad.mul_(mtp_scale)
+
+        # Step 4: Optimizer step
+        stats = self.optimizer_step()
+        stats["num_micro_batches"] = len(mb_list.mbs)
+        if mtp_batch is not None:
             stats["mtp_loss"] = (metrics[0] / metrics[1].clamp(min=1)).item()
         return stats
 
@@ -4278,6 +4299,10 @@ class MegatronEngine(TrainEngine):
                 output.logprobs if isinstance(output, ChunkedLMHeadOutput) else output
             )
             loss = connected_output.mean() * 0.0
+            if "_mtp_loss" in inputs:
+                loss = inputs["_mtp_loss"].apply(
+                    loss, inputs["loss_mask"], inputs.get("cu_seqlens")
+                )
             if per_token_loss:
                 return self._build_per_token_loss_output(
                     loss, local_weight, loss_multiplier, token_count=token_count
@@ -4439,6 +4464,10 @@ class MegatronEngine(TrainEngine):
             # Deferred token-mean losses return their post-filter denominator.
             loss, local_weight = loss
             token_count = local_weight
+        if "_mtp_loss" in inputs:
+            loss = inputs["_mtp_loss"].apply(
+                loss, inputs["loss_mask"], inputs.get("cu_seqlens")
+            )
         if filtered_token_counts is not None:
             filtered_token_counts.append(local_weight.detach().long())
 
