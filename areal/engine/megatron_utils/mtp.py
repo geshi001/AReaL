@@ -13,6 +13,7 @@ _MTP_BATCH = contextvars.ContextVar("areal_mtp_batch", default=None)
 
 _MTP_TRAIN_LABELS = contextvars.ContextVar("areal_mtp_labels", default=None)
 _MTP_TRAIN_LOSS_MASK = contextvars.ContextVar("areal_mtp_mask", default=None)
+_MTP_DEFERRED_LOSS = contextvars.ContextVar("areal_mtp_deferred_loss", default=None)
 
 
 def _wrap_forward_for_mtp_kwargs(model_cls) -> None:
@@ -37,9 +38,13 @@ def _wrap_forward_for_mtp_kwargs(model_cls) -> None:
         batch_token = _MTP_BATCH.set(mtp_kwargs.get("batch") if mtp_kwargs else None)
         labels_token = _MTP_TRAIN_LABELS.set(mtp_labels)
         mask_token = _MTP_TRAIN_LOSS_MASK.set(mtp_loss_mask)
+        deferred_token = _MTP_DEFERRED_LOSS.set(
+            mtp_kwargs.get("deferred") if mtp_kwargs else None
+        )
         try:
             return _orig_forward(self, *args, **kwargs)
         finally:
+            _MTP_DEFERRED_LOSS.reset(deferred_token)
             _MTP_TRAIN_LOSS_MASK.reset(mask_token)
             _MTP_TRAIN_LABELS.reset(labels_token)
             _MTP_BATCH.reset(batch_token)
@@ -124,6 +129,12 @@ def _mtp_loss(
     batch = _MTP_BATCH.get()
     if batch is None:
         raise ValueError("MTP training requires whole-batch normalization")
+    deferred = _MTP_DEFERRED_LOSS.get()
+    if deferred is not None:
+        deferred.capture(
+            losses, mask, config.mtp_loss_scaling_factor, packed_seq_params, cp_group
+        )
+        return main_hidden
     if is_training:
         batch["metrics"].add_(
             torch.stack((losses.detach().float().sum(), mask.sum().float()))
@@ -131,6 +142,50 @@ def _mtp_loss(
     return MTPLossAutoScaler.apply(
         main_hidden, losses * config.mtp_loss_scaling_factor * batch["scale"]
     )
+
+
+class _DeferredMTPLoss:
+    """Apply a training-forward whole-row filter before MTP backward."""
+
+    def __init__(self, batch):
+        self._batch = batch
+
+    def capture(self, losses, mask, coefficient, packed_seq_params, cp_group):
+        self._losses = losses
+        self._mask = mask
+        self._coefficient = coefficient
+        if packed_seq_params is None:
+            self._row_lengths = torch.full(
+                (mask.shape[0],), mask.shape[1], device=mask.device, dtype=torch.long
+            )
+        else:
+            cp_size = 1 if cp_group is None else cp_group.size()
+            self._row_lengths = packed_seq_params.cu_seqlens_q.diff().long() // cp_size
+
+    def apply(self, loss, mask, cu_seqlens):
+        from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
+
+        if cu_seqlens is None:
+            keep = mask.bool().any(-1)
+        else:
+            counts = torch.cat((mask.new_zeros(1), mask.cumsum(0)))
+            keep = counts[cu_seqlens[1:]] > counts[cu_seqlens[:-1]]
+        keep = torch.nn.functional.pad(
+            keep, (0, self._row_lengths.numel() - keep.numel())
+        )
+        keep = torch.repeat_interleave(
+            keep, self._row_lengths, output_size=self._mask.numel()
+        ).reshape_as(self._mask)
+        losses = self._losses * keep
+        del self._losses
+        self._batch["metrics"].add_(
+            torch.stack(
+                (losses.detach().float().sum(), (self._mask * keep).sum().float())
+            )
+        )
+        return MTPLossAutoScaler.apply(
+            loss, losses * self._coefficient * self._batch["scale"]
+        ).clone()  # MCore scales the returned scalar in-place.
 
 
 def prepare_mtp_mask(
