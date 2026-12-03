@@ -195,9 +195,11 @@ def _reuse_error_config(**overrides):
     return PPOActorConfig(**values)
 
 
-def test_megatron_reuse_error_filter_skips_independent_forward():
+@pytest.mark.parametrize("mtp", [False, True])
+def test_megatron_reuse_error_filter_skips_independent_forward(mtp):
     """A training-forward gate needs no prox_logp tensor or inference call."""
     config = _reuse_error_config()
+    config.megatron.enable_mtp_training = mtp
     batch = _rollout_batch(torch.zeros(2, 3))
     batch.pop("prox_logp")
     actor = PPOActor(config, MagicMock())
@@ -221,7 +223,6 @@ def test_megatron_reuse_error_filter_skips_independent_forward():
         "method",
         "kl",
         "adv",
-        "mtp",
         "aux",
         "z_loss",
         "tree",
@@ -241,8 +242,6 @@ def test_unsupported_error_filter_config_retains_recompute(change):
         config.kl_ctl = 0.1
     elif change == "adv":
         config.adv_norm = NormConfig()
-    elif change == "mtp":
-        config.megatron.enable_mtp_training = True
     elif change == "aux":
         config.mindspeed.moe_aux_loss_coeff = 0.01
     elif change == "z_loss":

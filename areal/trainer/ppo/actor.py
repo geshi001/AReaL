@@ -958,6 +958,7 @@ def grpo_loss_fn(
             seq_logprob_error_threshold,
             input_data.get("cu_seqlens"),
         ).bool()
+        input_data["loss_mask"] = denominator_mask
         # Count after error filtering, but before RS narrows only the numerator.
         filtered_token_count = denominator_mask.count_nonzero()
     loss_mask = denominator_mask
