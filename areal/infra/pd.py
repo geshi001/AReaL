@@ -178,13 +178,14 @@ def validate_pd(config, *, training: bool) -> None:
                 raise ValueError(
                     "PD colocated P/D pools must cover the actor devices exactly"
                 )
-        for engine in (actor, rollout):
-            for spec in engine.scheduling_spec:
-                if spec.env_vars.get("AWEX_DESTROY_PG_AFTER_UPDATE") != "1":
-                    raise ValueError(
-                        "PD requires AWEX_DESTROY_PG_AFTER_UPDATE=1 "
-                        "on actor and rollout workers"
-                    )
+        else:
+            for engine in (actor, rollout):
+                for spec in engine.scheduling_spec:
+                    if spec.env_vars.get("AWEX_DESTROY_PG_AFTER_UPDATE") != "1":
+                        raise ValueError(
+                            "PD requires AWEX_DESTROY_PG_AFTER_UPDATE=1 "
+                            "on actor and rollout workers"
+                        )
         for role in ("prefill", "decode"):
             awex = pool_awex_config(config, role)
             colocated = rollout.scheduling_strategy.type == "colocation"

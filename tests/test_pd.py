@@ -314,7 +314,9 @@ def test_pd_validation_rejects_unsupported_config_before_launch(pd_config, case,
     elif case == "transport":
         pd_config.actor.weight_update_mode = "xccl"
     else:
-        pd_config.rollout.scheduling_spec[0].env_vars.clear()
+        pd_config.rollout.scheduling_spec[0].env_vars[
+            "AWEX_DESTROY_PG_AFTER_UPDATE"
+        ] = "0"
     with pytest.raises(ValueError, match=match):
         validate_pd(pd_config, training=True)
 
@@ -328,7 +330,8 @@ def test_pd_awex_metadata_isolates_pool_sessions_and_receiver_namespaces(pd_conf
     assert prefill.with_version(7).pd_pool == "prefill"
 
 
-def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
+@pytest.mark.parametrize("destroy_pg", ["0", "1"])
+def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config, destroy_pg):
     """The union of P/D readers covers actors in one IPC/HCCL domain."""
     pd_config.scheduler = SimpleNamespace(type="ray")
     pd_config.enable_offload = True
@@ -340,6 +343,8 @@ def test_pd_colocation_validation_and_disjoint_parent_selection(pd_config):
     pd_config.awex.enable_colocate_mode = True
     pd_config.rollout.pd.prefill.awex.clear()
     pd_config.rollout.pd.decode.awex.clear()
+    for engine in (pd_config.actor, pd_config.rollout):
+        engine.scheduling_spec[0].env_vars["AWEX_DESTROY_PG_AFTER_UPDATE"] = destroy_pg
     validate_pd(pd_config, training=True)
     controller = RolloutController(Mock(), pd_config.rollout, Mock())
     assert controller._pd_target_worker_indices(prefill=True) == list(range(16))
