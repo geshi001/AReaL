@@ -7,7 +7,7 @@ from http import HTTPStatus
 
 import uvloop
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, ORJSONResponse
 from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
 from vllm.entrypoints.common.startup import cli_env_setup
 from vllm.entrypoints.launchers.api_server.entry import run_server
@@ -397,6 +397,18 @@ async def generate(request: GenerateRequest, raw_request: Request):
 
     await _wait_if_paused()
 
+    if (
+        not request.stream
+        and raw_request.app.state.vllm_config.model_config.enable_return_routed_experts
+    ):
+        response = await raw_request.app.state.serving_tokens.serve_tokens(
+            request, raw_request
+        )
+        if isinstance(response, ErrorResponse):
+            return JSONResponse(
+                content=response.model_dump(), status_code=response.error.code
+            )
+        return ORJSONResponse(response.model_dump())
     return await original_generate(request, raw_request)
 
 

@@ -10,6 +10,8 @@ than as messages, so the server never re-renders the conversation.
 
 import base64
 from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -561,3 +563,47 @@ def test_matching_placeholder_count_passes_the_guard():
     )
 
     assert payload["token_ids"] == req.collapsed_input_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("r3,stream", [(False, False), (True, True), (True, False)])
+async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stream):
+    """Only non-streaming R3 calls bypass the already-encoded native response."""
+    import inspect
+
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    original = server.JSONResponse({"native": True})
+    native = AsyncMock(return_value=original)
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+        GenerateResponse,
+    )
+
+    structured = GenerateResponse(
+        request_id="r3-fast-path", choices=[{"index": 0, "token_ids": [42]}]
+    )
+    serving = AsyncMock(return_value=structured)
+    monkeypatch.setattr(server, "original_generate", native)
+    request = SimpleNamespace(stream=stream)
+    raw = SimpleNamespace(
+        headers={},
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                vllm_config=SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        enable_return_routed_experts=r3,
+                    )
+                ),
+                serving_tokens=SimpleNamespace(serve_tokens=serving),
+            )
+        ),
+    )
+    result = await inspect.unwrap(server.generate)(request, raw)
+    if r3 and not stream:
+        serving.assert_awaited_once_with(request, raw)
+        native.assert_not_awaited()
+        assert result.body == server.ORJSONResponse(structured.model_dump()).body
+    else:
+        native.assert_awaited_once_with(request, raw)
+        serving.assert_not_awaited()
+        assert result is original
