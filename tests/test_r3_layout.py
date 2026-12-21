@@ -143,8 +143,9 @@ def test_prepare_native_replay_slabs_rejects_bad_local_moe_index(monkeypatch):
 @pytest.mark.parametrize("cp_rank", [0, 1])
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize("routing_dtype", [torch.int32, torch.uint8])
 def test_cpu_replay_layout_preserves_cp_zigzag_then_native_sp(
-    monkeypatch, cp_rank, tp_rank, sequence_parallel
+    monkeypatch, cp_rank, tp_rank, sequence_parallel, routing_dtype
 ):
     """Local CPU slabs preserve padding, reordered layers and native SP order."""
     from megatron.core import parallel_state as mpu
@@ -157,7 +158,7 @@ def test_cpu_replay_layout_preserves_cp_zigzag_then_native_sp(
         "megatron.core.tensor_parallel.mappings.get_tensor_model_parallel_group_if_none",
         lambda _: group,
     )
-    routed = torch.arange(2 * 6 * 4 * 2, dtype=torch.int32).reshape(2, 6, 4, 2)
+    routed = torch.arange(2 * 6 * 4 * 2, dtype=routing_dtype).reshape(2, 6, 4, 2)
     mb = _mb_input(orig_cu=[0, 5, 8], padded_cu=[0, 8, 16, 24])
     # Explicitly build the three padded segments, including batch padding.
     packed = torch.cat(

@@ -84,6 +84,11 @@ def decode_sglang_routed_experts(
     return flat.reshape(num_sgl_tokens, -1)
 
 
+def _routing_dtype(routed_experts: Sequence[np.ndarray | None]) -> np.dtype:
+    dtypes = {np.asarray(value).dtype for value in routed_experts if value is not None}
+    return np.dtype(np.uint8 if dtypes == {np.dtype(np.uint8)} else np.int32)
+
+
 def _reshape_routed_experts(
     routed_experts: np.ndarray,
     *,
@@ -91,7 +96,7 @@ def _reshape_routed_experts(
     topk: int,
     moe_layer_indices: Sequence[int] | None = None,
 ) -> np.ndarray:
-    arr = np.asarray(routed_experts, dtype=np.int32)
+    arr = np.asarray(routed_experts, dtype=_routing_dtype([routed_experts]))
     if arr.ndim == 2:
         expected_flat_dim = num_moe_layers * topk
         if arr.shape[1] % topk != 0:
@@ -148,7 +153,9 @@ def _preprocess_one(
     topk: int,
     moe_layer_indices: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, bool]:
-    out = np.zeros((seq_len, num_moe_layers, topk), dtype=np.int32)
+    out = np.zeros(
+        (seq_len, num_moe_layers, topk), dtype=_routing_dtype([routed_experts])
+    )
     if routed_experts is None:
         return out, False
 
@@ -197,7 +204,7 @@ def preprocess_routed_experts_batch(
 
     batch = np.zeros(
         (len(routed_experts), max_seq_len, num_moe_layers, topk),
-        dtype=np.int32,
+        dtype=_routing_dtype(routed_experts),
     )
     valid: list[bool] = []
     for idx, (sample_routing, seq_len) in enumerate(zip(routed_experts, seq_lens)):
@@ -219,6 +226,6 @@ def preprocess_routed_experts_batch(
         valid.append(sample_valid)
 
     return {
-        "routed_experts": torch.as_tensor(batch, dtype=torch.int32, device=device),
+        "routed_experts": torch.as_tensor(batch, device=device),
         "r3_routing_valid": torch.as_tensor(valid, dtype=torch.bool, device=device),
     }
