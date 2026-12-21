@@ -35,6 +35,7 @@ def slice_local_moe_layers(
 def _pack_routing_to_padded_order(
     routed_experts: torch.Tensor,
     mb_input: Any,
+    local_moe_indices: list[int] | tuple[int, ...],
 ) -> NativeReplaySlabs:
     """Pack ``[B, S, L, K]`` routing into Megatron's padded packed token order."""
 
@@ -72,7 +73,7 @@ def _pack_routing_to_padded_order(
 
     total_padded_tokens = padded_cu_list[-1]
     packed = torch.empty(
-        (total_padded_tokens, *routed_experts.shape[2:]),
+        (total_padded_tokens, len(local_moe_indices), routed_experts.shape[3]),
         dtype=routed_experts.dtype,
         device=routed_experts.device,
     )
@@ -107,7 +108,7 @@ def _pack_routing_to_padded_order(
                 reason="empty_sequence",
             )
 
-        rows = routed_experts[sample_idx, :real_len]
+        rows = routed_experts[sample_idx, :real_len][:, local_moe_indices, :]
         fill_row = rows[-1]
         packed[padded_start : padded_start + real_len] = rows
         if padded_len > real_len:
@@ -186,8 +187,9 @@ def prepare_native_replay_slabs(
 
     # Select PP/VPP layers before allocating the packed tensor. The engine
     # supplies CPU routing and metadata, so CP/SP slicing also stays on CPU.
-    local_routing = routed_experts[:, :, list(local_moe_indices), :]
-    packed_result = _pack_routing_to_padded_order(local_routing, mb_input)
+    packed_result = _pack_routing_to_padded_order(
+        routed_experts, mb_input, local_moe_indices
+    )
     if packed_result.skip_replay:
         return packed_result
     packed_routing = packed_result.slabs[0]
