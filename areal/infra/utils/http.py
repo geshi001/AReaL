@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
 
@@ -143,6 +144,7 @@ async def arequest_with_retry(
     retry_delay: float = 1.0,
     verbose=False,
     headers: dict[str, str] | None = None,
+    json_loads: Callable[[bytes], Any] | None = None,
 ) -> dict | str | bytes:
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT
@@ -204,7 +206,11 @@ async def arequest_with_retry(
                     )
                 ctype = response.content_type or ""
                 if ctype == "application/json":
-                    res = await response.json()
+                    res = (
+                        await response.json()
+                        if json_loads is None
+                        else json_loads(await response.read())
+                    )
                 elif ctype.startswith("text/"):
                     res = await response.text()
                 else:

@@ -32,6 +32,32 @@ def decode_vllm_routed_experts(
     return routed_experts
 
 
+def merge_pd_routed_experts(
+    prefill: str,
+    decode: str,
+    *,
+    prompt_tokens: int,
+    output_tokens: int,
+) -> np.ndarray:
+    """Join P's prompt prefix with D's last-prompt and generated-token routes."""
+    p = decode_vllm_routed_experts(prefill, source="PD prefill")
+    d = decode_vllm_routed_experts(decode, source="PD decode")
+    prefix = prompt_tokens - 1
+    if (
+        p.shape[0] not in (prefix, prompt_tokens)
+        or d.shape[0] != output_tokens
+        or p.shape[1:] != d.shape[1:]
+    ):
+        raise r3_error(
+            "PD routing does not cover the forwarded token positions",
+            prefill_shape=p.shape,
+            decode_shape=d.shape,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+        )
+    return np.concatenate((p[:prefix], d), axis=0)
+
+
 def decode_sglang_routed_experts(
     raw_routed_experts: str,
     *,
