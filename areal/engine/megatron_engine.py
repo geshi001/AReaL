@@ -464,7 +464,7 @@ class MegatronEngine(TrainEngine):
         self._r3_pending_routed_experts: torch.Tensor | None = None
         self._r3_pending_valid: torch.Tensor | None = None
 
-        if self._r3_enabled and self.mcore_config.enable_mtp:
+        if self._r3_enabled and self.mcore_config.enable_mtp_training:
             raise ValueError("R3 router replay does not support MTP layers.")
         if self._r3_enabled and self.mcore_config.moe_router_fusion:
             raise ValueError(
@@ -1696,17 +1696,6 @@ class MegatronEngine(TrainEngine):
                 expected_num_moe_layers=self._r3_moe_config.num_moe_layers,
                 expected_topk=self._r3_moe_config.topk,
             )
-        if routed_experts.numel() > 0:
-            min_expert = int(routed_experts.min().item())
-            max_expert = int(routed_experts.max().item())
-            if min_expert < 0 or max_expert >= self._r3_num_moe_experts:
-                raise r3_error(
-                    "R3 routed_experts contains expert id outside Megatron MoE range",
-                    min_expert=min_expert,
-                    max_expert=max_expert,
-                    num_moe_experts=self._r3_num_moe_experts,
-                )
-
         # Keep the full routing batch on CPU, like the token microbatches.
         routed_experts = routed_experts.detach().to(device="cpu")
         routing_valid = routing_valid.detach().to(device="cpu", dtype=torch.bool)
@@ -1719,19 +1708,37 @@ class MegatronEngine(TrainEngine):
                     forward_indices_len=len(forward_indices),
                     routed_batch_size=routed_experts.shape[0],
                 )
-            routed_experts = routed_experts[forward_indices]
-            routing_valid = routing_valid[forward_indices]
 
         routed_mbs: list[torch.Tensor] = []
         valid_mbs: list[torch.Tensor] = []
+        layout_mbs: list[MicroBatchItem] = []
         offset = 0
-        for mb in mb_list.mbs:
-            cu_seqlens = mb.get("cu_seqlens")
+        for mb_input in mb_list:
+            cu_seqlens = mb_input.orig_mb.get("cu_seqlens")
             if cu_seqlens is None:
                 raise r3_error("R3 micro-batch split requires packed cu_seqlens")
+            cu_seqlens = cu_seqlens.cpu()
+            old_cu = (
+                mb_input.old_cu_seqlens.cpu()
+                if mb_input.old_cu_seqlens is not None
+                else None
+            )
+            layout_mbs.append(
+                mb_input._replace(
+                    orig_mb={"cu_seqlens": cu_seqlens},
+                    padded_mb={"cu_seqlens": mb_input.padded_mb["cu_seqlens"].cpu()},
+                    old_cu_seqlens=old_cu,
+                )
+            )
             n_seqs = int(cu_seqlens.shape[0] - 1)
-            routed_mbs.append(routed_experts[offset : offset + n_seqs])
-            valid_mbs.append(routing_valid[offset : offset + n_seqs])
+            indices = (
+                slice(offset, offset + n_seqs)
+                if forward_indices is None
+                else forward_indices[offset : offset + n_seqs]
+            )
+            max_seqlen = int(cu_seqlens.diff().max().item())
+            routed_mbs.append(routed_experts[:, :max_seqlen][indices])
+            valid_mbs.append(routing_valid[indices])
             offset += n_seqs
         if offset != routed_experts.shape[0]:
             raise r3_error(
@@ -1754,6 +1761,7 @@ class MegatronEngine(TrainEngine):
         return {
             "routed_mbs": routed_mbs,
             "valid_mbs": valid_mbs,
+            "layout_mbs": layout_mbs,
             "real_tokens_by_mb": [int(x) for x in mb_list.group_lens],
             "stats": {
                 "batches_with_side_channel": 1,
@@ -1814,7 +1822,6 @@ class MegatronEngine(TrainEngine):
         *,
         vp_stage: int,
         mb_idx: int,
-        mb_input: MicroBatchItem,
         forward_only: bool,
         sequence_parallel: bool,
     ) -> tuple[list[NativeRouterReplayRef], str] | None:
@@ -1859,7 +1866,7 @@ class MegatronEngine(TrainEngine):
         slabs = prepare_native_replay_slabs(
             routed_experts,
             routing_valid,
-            mb_input,
+            r3_context["layout_mbs"][mb_idx],
             self._r3_local_moe_indices.get(vp_stage, []),
             sequence_parallel=sequence_parallel,
         )
@@ -1887,12 +1894,21 @@ class MegatronEngine(TrainEngine):
 
         # Only this rank's PP/CP/SP slabs reach the accelerator. Do not move
         # the full [batch, sequence, global_layers, topk] routing tensor.
-        targets = []
-        for slab in slabs.slabs:
-            if slab.device.type == "cpu" and self.device.type == "cuda":
-                slab = slab.pin_memory()
-            targets.append(slab.to(self.device, non_blocking=True))
-        set_target_indices(refs, targets)
+        targets = torch.stack(slabs.slabs)
+        indices = targets.numpy()
+        min_expert = int(indices.min())
+        max_expert = int(indices.max())
+        if min_expert < 0 or max_expert >= self._r3_num_moe_experts:
+            raise r3_error(
+                "R3 routed_experts contains expert id outside Megatron MoE range",
+                min_expert=min_expert,
+                max_expert=max_expert,
+                num_moe_experts=self._r3_num_moe_experts,
+            )
+        if self.device.type == "cuda":
+            targets = targets.pin_memory()
+        targets = targets.to(self.device, non_blocking=True)
+        set_target_indices(refs, targets.unbind())
         set_router_replay_action(refs, "REPLAY_FORWARD")
         stats["replayed_microbatches"] += 1
         stats["mode_replay_microbatches"] += 1
@@ -1985,7 +2001,6 @@ class MegatronEngine(TrainEngine):
                     r3_context,
                     vp_stage=model_vp_stage,
                     mb_idx=mb_idx,
-                    mb_input=mb_input,
                     forward_only=forward_only,
                     sequence_parallel=bool(
                         getattr(model_config, "sequence_parallel", False)

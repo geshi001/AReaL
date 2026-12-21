@@ -218,8 +218,11 @@ def test_split_r3_minibatches_follows_forward_indices():
     mb_inputs = SimpleNamespace(
         forward_indices=[2, 0, 1],
         mbs=[
-            {"input_ids": torch.ones(2, 4)},
-            {"input_ids": torch.ones(1, 4)},
+            {"input_ids": torch.ones(2, 4), "attention_mask": torch.ones(2, 4)},
+            {
+                "input_ids": torch.ones(1, 4),
+                "attention_mask": torch.tensor([[1, 1, 0, 0]]),
+            },
         ],
     )
 
@@ -227,7 +230,7 @@ def test_split_r3_minibatches_follows_forward_indices():
 
     torch.testing.assert_close(r3_mbs[0][0], routed[[2, 0]], rtol=0, atol=0)
     torch.testing.assert_close(r3_mbs[0][1], valid[[2, 0]], rtol=0, atol=0)
-    torch.testing.assert_close(r3_mbs[1][0], routed[[1]], rtol=0, atol=0)
+    torch.testing.assert_close(r3_mbs[1][0], routed[[1], :2], rtol=0, atol=0)
     torch.testing.assert_close(r3_mbs[1][1], valid[[1]], rtol=0, atol=0)
 
 
@@ -273,8 +276,9 @@ def test_ppo_update_keeps_routing_and_prepared_loss_aligned(
     def train_batch(batch, loss_fn, loss_weight_fn):
         rows = batch["input_ids"][:, 0]
         observed_rows.extend(rows.tolist())
+        max_seqlen = int(batch["attention_mask"].sum(-1).max())
         torch.testing.assert_close(
-            engine._r3_pending_routed_experts, routed[rows], rtol=0, atol=0
+            engine._r3_pending_routed_experts, routed[rows, :max_seqlen], rtol=0, atol=0
         )
         torch.testing.assert_close(
             engine._r3_pending_valid, valid[rows], rtol=0, atol=0
