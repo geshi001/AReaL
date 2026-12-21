@@ -353,8 +353,14 @@ def test_validation_preflight_checks_protocol_without_importing_trainer(
 
 @pytest.mark.parametrize("validation_enabled", [True, False])
 @pytest.mark.parametrize(
-    "pad_token_id,eos_token_id,fallback_token_id",
-    [(42, 17, 42), (0, 17, 0), (None, 17, 17), (None, None, 0)],
+    "pad_token_id,eos_token_id,fallback_token_id,r3_enabled",
+    [
+        (42, 17, 42, False),
+        (0, 17, 0, False),
+        (None, 17, 17, False),
+        (None, None, 0, False),
+        (42, 17, 42, True),
+    ],
 )
 def test_entrypoint_selects_shared_workflow_and_tokenizer_fallback(
     tmp_path,
@@ -363,11 +369,15 @@ def test_entrypoint_selects_shared_workflow_and_tokenizer_fallback(
     pad_token_id,
     eos_token_id,
     fallback_token_id,
+    r3_enabled,
 ):
     """Both splits use the shared wrapper with an existing tokenizer's safe ID."""
     path = _write_config(tmp_path, _task())
     if validation_enabled:
         _enable_validation(path)
+    config = OmegaConf.load(path)
+    config.rollout.return_routed_experts = r3_enabled
+    OmegaConf.save(config, path)
     calls = {}
 
     class FakeTrainer:
@@ -385,6 +395,10 @@ def test_entrypoint_selects_shared_workflow_and_tokenizer_fallback(
 
         def train(self, **kwargs):
             calls["train"] = kwargs
+
+        def _resolve_actor_r3_moe_config(self):
+            calls["r3_calls"] = calls.get("r3_calls", 0) + 1
+            return SimpleNamespace(num_moe_layers=2, topk=2)
 
     real_import = builtins.__import__
 
@@ -411,12 +425,15 @@ def test_entrypoint_selects_shared_workflow_and_tokenizer_fallback(
     training_kwargs = calls["train"]["workflow_kwargs"]
     assert training_kwargs["fallback_token_id"] == fallback_token_id
     assert training_kwargs["agent_kwargs"]["runner_url"] == "http://runner:8080"
+    assert training_kwargs["r3_shape"] == ((2, 2) if r3_enabled else None)
+    assert calls.get("r3_calls", 0) == int(r3_enabled)
     if validation_enabled:
         assert calls["trainer"] == "mlperf"
         assert calls["datasets"]["valid_dataset"] == [_task()]
         assert calls["train"]["eval_workflow"] == workflow_path
         eval_kwargs = calls["train"]["eval_workflow_kwargs"]
         assert eval_kwargs["fallback_token_id"] == fallback_token_id
+        assert eval_kwargs["r3_shape"] == training_kwargs["r3_shape"]
         kwargs = eval_kwargs["agent_kwargs"]
         assert kwargs["temperature"] == 0.1
         assert kwargs["top_p"] == 0.95
