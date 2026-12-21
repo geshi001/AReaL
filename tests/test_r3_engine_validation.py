@@ -7,9 +7,11 @@ import torch
 
 pytest.importorskip("torch_npu")
 
+from areal.api.cli_args import MicroBatchSpec
 from areal.engine.megatron_engine import MegatronEngine
 from areal.engine.r3.asserts import R3Error
 from areal.engine.r3.config import R3MoEConfig
+from areal.utils.data import MicroBatchList
 
 pytestmark = pytest.mark.npu
 
@@ -93,10 +95,15 @@ def _fake_engine(
     return engine
 
 
-def _fake_mb_list(batch_size: int) -> SimpleNamespace:
-    return SimpleNamespace(
+def _fake_mb_list(batch_size: int) -> MicroBatchList:
+    mbs = [{"cu_seqlens": torch.tensor([0, batch_size], dtype=torch.int32)}]
+    return MicroBatchList(
+        data={},
+        mb_spec=MicroBatchSpec(n_mbs=1),
         forward_indices=None,
-        mbs=[{"cu_seqlens": torch.tensor([0, batch_size], dtype=torch.int32)}],
+        mbs=mbs,
+        padded_mbs=mbs,
+        old_cu_seqlens_list=None,
         group_lens=[batch_size],
         padding_lengths=[0],
         padded_to_lengths=[batch_size],
@@ -112,27 +119,48 @@ def test_prepare_r3_forward_context_rejects_layer_topk_mismatch():
 
 
 @pytest.mark.parametrize("bad_expert_id", [-1, 4])
-def test_prepare_r3_forward_context_rejects_expert_id_out_of_range(
+def test_begin_r3_replay_rejects_local_expert_id_out_of_range(
     bad_expert_id: int,
+    monkeypatch,
 ):
     routed = torch.ones(1, 4, 2, 2, dtype=torch.int32)
     routed[0, 0, 0, 0] = bad_expert_id
     engine = _fake_engine(routed, num_moe_experts=4)
+    engine._r3_router_groups = {0: [object()]}
+    engine._r3_local_moe_indices = {0: [0]}
+    monkeypatch.setattr(
+        "areal.engine.megatron_engine.mpu.get_context_parallel_world_size", lambda: 1
+    )
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    mb_list = _fake_mb_list(batch_size=1)
+    mb_list.mbs[0]["cu_seqlens"] = cu
+    context = engine._prepare_r3_forward_context(mb_list)
 
     with pytest.raises(R3Error, match="outside Megatron MoE range"):
-        engine._prepare_r3_forward_context(_fake_mb_list(batch_size=1))
+        engine._begin_r3_microbatch_replay(
+            context,
+            vp_stage=0,
+            mb_idx=0,
+            forward_only=True,
+            sequence_parallel=False,
+        )
 
 
 def test_prepare_r3_forward_context_records_batch_validity_stats():
     routed = torch.ones(3, 4, 2, 2, dtype=torch.int32)
     valid = torch.tensor([True, False, True])
     engine = _fake_engine(routed, routing_valid=valid)
-    mb_list = SimpleNamespace(
+    mbs = [
+        {"cu_seqlens": torch.tensor([0, 4, 8], dtype=torch.int32)},
+        {"cu_seqlens": torch.tensor([0, 4], dtype=torch.int32)},
+    ]
+    mb_list = MicroBatchList(
+        data={},
+        mb_spec=MicroBatchSpec(n_mbs=1),
         forward_indices=[2, 0, 1],
-        mbs=[
-            {"cu_seqlens": torch.tensor([0, 4, 8], dtype=torch.int32)},
-            {"cu_seqlens": torch.tensor([0, 4], dtype=torch.int32)},
-        ],
+        mbs=mbs,
+        padded_mbs=mbs,
+        old_cu_seqlens_list=None,
         group_lens=[8, 4],
         padding_lengths=[2, 0],
         padded_to_lengths=[10, 4],
@@ -155,6 +183,32 @@ def test_prepare_r3_forward_context_records_batch_validity_stats():
     assert stats["tokens_padding"] == 2
 
 
+def test_r3_microbatch_permutation_trims_padding_before_copy():
+    """Each CPU microbatch keeps its own length and the engine's row order."""
+    routed = torch.arange(3 * 8 * 2 * 2, dtype=torch.int32).reshape(3, 8, 2, 2)
+    engine = _fake_engine(routed)
+    mbs = [
+        {"cu_seqlens": torch.tensor([0, 3, 5])},
+        {"cu_seqlens": torch.tensor([0, 1])},
+    ]
+    mb_list = MicroBatchList(
+        data={},
+        mb_spec=MicroBatchSpec(n_mbs=1),
+        forward_indices=[2, 0, 1],
+        mbs=mbs,
+        padded_mbs=mbs,
+        old_cu_seqlens_list=None,
+        group_lens=[5, 1],
+        padding_lengths=[0, 0],
+        padded_to_lengths=[5, 1],
+    )
+    context = engine._prepare_r3_forward_context(mb_list)
+    for actual, expected in zip(
+        context["routed_mbs"], [routed[[2, 0], :3], routed[[1], :1]], strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_begin_r3_microbatch_replay_counts_no_router_stage():
     routed = torch.ones(1, 4, 2, 2, dtype=torch.int32)
     engine = _fake_engine(routed)
@@ -165,7 +219,6 @@ def test_begin_r3_microbatch_replay_counts_no_router_stage():
         context,
         vp_stage=0,
         mb_idx=0,
-        mb_input=SimpleNamespace(orig_mb={}),
         forward_only=True,
         sequence_parallel=False,
     )
@@ -192,7 +245,6 @@ def test_begin_r3_microbatch_replay_counts_invalid_record_fallback(monkeypatch):
         context,
         vp_stage=0,
         mb_idx=0,
-        mb_input=SimpleNamespace(orig_mb={}),
         forward_only=False,
         sequence_parallel=False,
     )
@@ -224,19 +276,27 @@ def test_begin_r3_replay_transfers_only_local_slabs_after_cpu_layout(monkeypatch
     from areal.engine import megatron_engine as module
     from areal.engine.r3.layout import prepare_native_replay_slabs
 
-    routed = torch.ones(1, 4, 2, 2, dtype=torch.int32)
+    routed = torch.arange(16, dtype=torch.int32).reshape(1, 4, 2, 2) % 4
     engine = _fake_engine(routed)
     engine.device = torch.device("meta")
-    refs = [object()]
+    refs = [object(), object()]
     engine._r3_router_groups = {0: refs}
-    engine._r3_local_moe_indices = {0: [1]}
-    context = engine._prepare_r3_forward_context(_fake_mb_list(batch_size=1))
+    engine._r3_local_moe_indices = {0: [1, 0]}
     cu = torch.tensor([0, 4], dtype=torch.int32)
-    mb_input = SimpleNamespace(
-        orig_mb={"cu_seqlens": cu}, padded_mb={"cu_seqlens": cu}, old_cu_seqlens=cu
-    )
+    mb_list = _fake_mb_list(batch_size=1)
+    mb_list.mbs[0]["cu_seqlens"] = cu
+    context = engine._prepare_r3_forward_context(mb_list)
+    unreadable_cu = torch.empty_like(cu, device="meta")
+    mb_list.mbs[0]["cu_seqlens"] = unreadable_cu
     monkeypatch.setattr(module.mpu, "get_context_parallel_world_size", lambda: 1)
     calls = []
+    transfers = []
+    tensor_to = torch.Tensor.to
+
+    def track_transfer(tensor, *args, **kwargs):
+        if args and args[0] == engine.device:
+            transfers.append(tensor.clone())
+        return tensor_to(tensor, *args, **kwargs)
 
     def prepare(routes, valid, mb, layers, **kwargs):
         assert routes.device.type == "cpu"
@@ -246,26 +306,33 @@ def test_begin_r3_replay_transfers_only_local_slabs_after_cpu_layout(monkeypatch
         return prepare_native_replay_slabs(routes, valid, mb, layers, **kwargs)
 
     def set_targets(actual_refs, targets):
+        targets = list(targets)
         assert actual_refs is refs
-        assert len(targets) == 1
+        assert len(targets) == 2
         assert targets[0].shape == (4, 2)
         assert targets[0].device.type == "meta"
         assert targets[0].dtype == torch.long
+        assert (
+            targets[0].untyped_storage()._cdata == targets[1].untyped_storage()._cdata
+        )
         calls.append("transfer")
 
     monkeypatch.setattr(module, "prepare_native_replay_slabs", prepare)
+    monkeypatch.setattr(torch.Tensor, "to", track_transfer)
     monkeypatch.setattr(module, "set_target_indices", set_targets)
     monkeypatch.setattr(module, "set_router_replay_action", lambda *args: None)
     result = engine._begin_r3_microbatch_replay(
         context,
         vp_stage=0,
         mb_idx=0,
-        mb_input=mb_input,
         forward_only=True,
         sequence_parallel=False,
     )
     assert result == (refs, "replay")
     assert calls == ["prepare", "transfer"]
+    assert len(transfers) == 1
+    expected = torch.stack([routed[0, :, 1], routed[0, :, 0]]).long()
+    torch.testing.assert_close(transfers[0], expected, rtol=0, atol=0)
 
 
 def test_finish_r3_forward_only_releases_native_backward_queue():

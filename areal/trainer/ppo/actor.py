@@ -641,18 +641,20 @@ class PPOActor:
         routed_experts = localize_r3_tensor(routed_experts)
         routing_valid = localize_r3_tensor(routing_valid)
         forward_indices = mb_inputs.forward_indices
-        if forward_indices is not None:
-            routed_experts = routed_experts[forward_indices]
-            routing_valid = routing_valid[forward_indices]
-
         r3_mbs = []
         offset = 0
         for mb in mb_inputs.mbs:
             n_seqs = mb["input_ids"].shape[0]
+            indices = (
+                slice(offset, offset + n_seqs)
+                if forward_indices is None
+                else forward_indices[offset : offset + n_seqs]
+            )
+            max_seqlen = int(mb["attention_mask"].sum(-1).max().item())
             r3_mbs.append(
                 (
-                    routed_experts[offset : offset + n_seqs],
-                    routing_valid[offset : offset + n_seqs],
+                    routed_experts[:, :max_seqlen][indices],
+                    routing_valid[indices],
                 )
             )
             offset += n_seqs
