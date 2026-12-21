@@ -278,7 +278,7 @@ class VLLMBackend:
         stop_reason = choice.get("finish_reason") or "stop"
         output_tokens = list(choice.get("token_ids") or [])
         routed_experts = choice.get("routed_experts")
-        if routed_experts is not None:
+        if isinstance(routed_experts, str):
             routed_experts = decode_vllm_routed_experts(
                 routed_experts,
                 source="V1 VLLMBackend",
