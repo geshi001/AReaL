@@ -1,3 +1,29 @@
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 8e0846982b..3fac5745fa 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1294,14 +1294,16 @@ class VllmConfig:
+                     "parallelism (DCP > 1 or PCP > 1)."
+                 )
+ 
+-            # Incompatible with any KV connector — covers both PD disaggregation
+-            # (kv_producer/kv_consumer: routing captured on P can't reach D) and
+-            # single-instance KV offload/sharing (kv_both: slot_mapping semantics
+-            # change when KV blocks live outside local GPU memory, breaking the
+-            # slot-indexed routed_experts buffer).
++            # Mooncake PD returns P/D routing separately; the client joins it.
++            # Other KV connectors cannot restore slot-indexed routing metadata.
+             if (
+                 self.kv_transfer_config is not None
+                 and self.kv_transfer_config.is_kv_transfer_instance
++                and not (
++                    self.kv_transfer_config.kv_connector == "MooncakeConnectorV1"
++                    and self.kv_transfer_config.kv_role
++                    in ("kv_producer", "kv_consumer")
++                )
+             ):
+                 raise ValueError(
+                     "--enable-return-routed-experts is incompatible with KV "
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
 index be8130e314..ab582cb709 100644
 --- a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py

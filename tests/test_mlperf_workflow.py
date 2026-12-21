@@ -145,10 +145,17 @@ def _assert_failed_attempt(result, *, is_eval):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "is_eval,head_width", [(False, 0), (True, 0), (False, 1), (False, 3)]
+    "is_eval,r3,head_width",
+    [
+        (False, False, 0),
+        (True, False, 0),
+        (False, True, 0),
+        (False, False, 1),
+        (False, False, 3),
+    ],
 )
 async def test_group_preserves_failed_slot_siblings_and_multiturn_reward(
-    make_proxy, task, is_eval, head_width
+    make_proxy, task, is_eval, r3, head_width
 ):
     """A failed attempt remains one slot while siblings retain all usable turns."""
     workflow_context.set(WorkflowContext(is_eval=is_eval, task_id=17))
@@ -182,8 +189,23 @@ async def test_group_preserves_failed_slot_siblings_and_multiturn_reward(
         return 0.0 if index == 2 else 1.0
 
     proxy, sessions, finalizer = make_proxy(exports, run_agent)
+    if r3:
+        for export in exports:
+            for interaction in export.values():
+                interaction.r3_num_moe_layers = 2
+                interaction.r3_topk = 2
+                interaction.model_response.routed_experts = torch.full(
+                    (2, 2, 2), 3, dtype=torch.uint8
+                ).numpy()
     workflow = GroupedRolloutWorkflow(
-        MLPerfSWEWorkflow(proxy, fallback_token_id=7), 4, Mock()
+        MLPerfSWEWorkflow._from_workflow_resolver(
+            Mock(return_value=proxy),
+            {},
+            fallback_token_id=7,
+            r3_shape=(2, 2) if r3 else None,
+        ),
+        4,
+        Mock(),
     )
     task[VALIDATION_TASK_INDEX] = 8
     original = deepcopy(task)
@@ -235,6 +257,19 @@ async def test_group_preserves_failed_slot_siblings_and_multiturn_reward(
     else:
         assert torch.isneginf(result["sampler_head_logprobs"]).all()
     assert not any(name.startswith("validation_") for name in result)
+    if r3:
+        assert result["routed_experts"].dtype == torch.uint8
+        assert result["r3_routing_valid"].tolist() == [True, True, False, True, True]
+        assert result["routed_experts"][2].count_nonzero() == 0
+        torch.testing.assert_close(
+            result["routed_experts"][[0, 1, 3, 4]],
+            torch.full((4, 3, 2, 2), 3, dtype=torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+    else:
+        assert "routed_experts" not in result
+        assert "r3_routing_valid" not in result
 
     # The failed zero participates once, even though its own tokens carry no loss.
     norm = NormConfig(
@@ -537,7 +572,8 @@ def test_workflow_non_proxy_child_rejected():
         MLPerfSWEWorkflow(object(), fallback_token_id=7)
 
 
-def test_workflow_factory_resolves_proxy_child_and_is_detected():
+@pytest.mark.parametrize("r3_shape", [None, (2, 2)])
+def test_workflow_factory_resolves_proxy_child_and_is_detected(r3_shape):
     """The normal inference resolver supplies proxy settings and detects the agent."""
     engine = object.__new__(RemoteInfEngine)
     engine.logger = Mock()
@@ -548,6 +584,7 @@ def test_workflow_factory_resolves_proxy_child_and_is_detected():
     kwargs = {
         "agent_kwargs": {"runner_url": "http://runner", "model": "test-model"},
         "fallback_token_id": 7,
+        "r3_shape": r3_shape,
     }
     path = "examples.swe.mlperf.workflow.MLPerfSWEWorkflow"
 
@@ -557,10 +594,12 @@ def test_workflow_factory_resolves_proxy_child_and_is_detected():
 
     assert isinstance(workflow, GroupedRolloutWorkflow)
     assert isinstance(workflow.workflow, MLPerfSWEWorkflow)
+    assert workflow.workflow.r3_shape == r3_shape
     child = workflow.workflow.agent_workflow
     assert isinstance(child, OpenAIProxyWorkflow)
     assert isinstance(child.agent, NeMoGymSWEAgent)
     assert child.proxy_addr == "http://proxy"
+    assert child.r3_num_moe_layers is None
     assert list(MLPerfSWEWorkflow._iter_workflow_specs(kwargs)) == [
         (AGENT_PATH, kwargs["agent_kwargs"])
     ]

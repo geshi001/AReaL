@@ -852,3 +852,34 @@ async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stre
         native.assert_awaited_once_with(request, raw)
         serving.assert_not_awaited()
         assert result is original
+
+
+@pytest.mark.asyncio
+async def test_r3_generate_error_preserves_status_and_pd_active_count(monkeypatch):
+    """R3 errors retain the native payload and release PD admission accounting."""
+    import inspect
+
+    from areal.engine.vllm_ext import areal_vllm_server as server
+
+    monkeypatch.setattr(server, "_pd_active_requests", 0)
+    monkeypatch.setattr(server, "_pd_policy_version", 3)
+    error = server.ErrorResponse(
+        error={"message": "invalid", "type": "BadRequestError", "code": 400}
+    )
+    raw = SimpleNamespace(
+        headers={"X-Areal-Policy-Version": "3"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                vllm_config=SimpleNamespace(
+                    model_config=SimpleNamespace(enable_return_routed_experts=True)
+                ),
+                serving_tokens=SimpleNamespace(
+                    serve_tokens=AsyncMock(return_value=error)
+                ),
+            )
+        ),
+    )
+    result = await inspect.unwrap(server.generate)(SimpleNamespace(stream=False), raw)
+    assert result.status_code == 400
+    assert result.body == server.JSONResponse(error.model_dump()).body
+    assert server._pd_active_requests == 0

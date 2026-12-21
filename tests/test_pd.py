@@ -7,11 +7,14 @@ Mooncake transfer, APC and weight refresh remains a separate integration task.
 """
 
 import asyncio
+import base64
 import copy
+import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
@@ -43,6 +46,12 @@ from areal.infra.pd import (
 )
 from areal.trainer.rl_trainer import PPOTrainer
 from areal.utils.awex_runtime import prepare_awex_runtime
+
+
+def _encode_routed_experts(array):
+    with io.BytesIO() as buffer:
+        np.save(buffer, array, allow_pickle=False)
+        return base64.b64encode(buffer.getbuffer()).decode("ascii")
 
 
 def test_pd_session_round_robin_visits_instances_before_internal_ranks():
@@ -309,6 +318,79 @@ def test_pd_config_supports_structured_yaml_roundtrip(pd_config):
     assert OmegaConf.to_object(vllm).mamba_cache_mode == "align"
 
 
+def test_pd_r3_pool_flags_inherit_common_config(pd_config):
+    """Both pools capture routing while preserving their distinct TP layouts."""
+    pd_config.rollout.return_routed_experts = True
+    pd_config.vllm.enable_return_routed_experts = True
+    validate_pd(pd_config, training=True)
+    args = build_pd_server_args(pd_config)
+    assert args["prefill"]["enable_return_routed_experts"] is True
+    assert args["decode"]["enable_return_routed_experts"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefill_rows,output_tokens,reason",
+    [(3, [31], "stop"), (4, [31, 32], "stop"), (3, [31], "abort"), (3, [], "abort")],
+)
+async def test_pd_r3_joins_forwarded_token_routes(
+    monkeypatch, prefill_rows, output_tokens, reason
+):
+    """P covers the prefix; D owns the last prompt token, even after an abort."""
+    from areal.engine.vllm_remote import VLLMBackend
+
+    p = np.arange(prefill_rows * 4, dtype=np.uint8).reshape(prefill_rows, 2, 2)
+    d = np.full((len(output_tokens), 2, 2), 99, dtype=np.uint8)
+    prefilled = {
+        "choices": [{"token_ids": [999], "routed_experts": _encode_routed_experts(p)}],
+        "kv_transfer_params": {"do_remote_prefill": True},
+    }
+    decoded = {
+        "choices": [
+            {
+                "token_ids": output_tokens,
+                "logprobs": {"content": [{"logprob": -0.1}] * len(output_tokens)},
+                "finish_reason": reason,
+                "routed_experts": _encode_routed_experts(d) if output_tokens else None,
+            }
+        ]
+    }
+    send = AsyncMock(side_effect=[prefilled, decoded])
+    monkeypatch.setattr("areal.infra.pd.arequest_with_retry", send)
+    transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
+    sampling = {"stop": ["<end>"], "detokenize": True}
+    result = await transport.generate(
+        session=None,
+        payload={"token_ids": [1, 2, 3, 4], "sampling_params": sampling},
+        session_index=0,
+        version=0,
+        timeout=10,
+        return_routed_experts=True,
+    )
+    p_request, d_request = [call.kwargs["payload"] for call in send.await_args_list]
+    import orjson
+
+    assert all(
+        call.kwargs["json_loads"] is orjson.loads for call in send.await_args_list
+    )
+    assert p_request["sampling_params"]["routed_experts_prompt_start"] == 0
+    assert p_request["sampling_params"]["detokenize"] is False
+    assert "stop" not in p_request["sampling_params"]
+    assert d_request["sampling_params"]["detokenize"] is True
+    assert d_request["sampling_params"]["stop"] == ["<end>"]
+    assert sampling == {"stop": ["<end>"], "detokenize": True}
+    assert d_request["sampling_params"]["routed_experts_prompt_start"] == 3
+    parsed = VLLMBackend().parse_generation_response(result)
+    assert parsed.output_tokens == output_tokens
+    if output_tokens:
+        assert parsed.routed_experts is result["choices"][0]["routed_experts"]
+        np.testing.assert_array_equal(
+            parsed.routed_experts, np.concatenate((p[:3], d), axis=0)
+        )
+    else:
+        assert parsed.routed_experts is None
+
+
 @pytest.mark.parametrize(
     "case,match",
     [
@@ -494,6 +576,8 @@ async def test_pd_transport_relays_kv_but_returns_only_decode_tokens(monkeypatch
     )
     assert result is decoded
     p, d = [call.kwargs for call in send.await_args_list]
+    assert "json_loads" not in p and "json_loads" not in d
+    assert "detokenize" not in p["payload"]["sampling_params"]
     assert p["payload"]["token_ids"] == d["payload"]["token_ids"] == [10, 20]
     assert (
         p["payload"]["token_ids"] is d["payload"]["token_ids"] is payload["token_ids"]
@@ -552,8 +636,10 @@ async def test_pd_transport_never_submits_decode_without_current_kv(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("r3", [False, True])
 async def test_pd_interrupted_generation_keeps_token_logprob_version_alignment(
     monkeypatch,
+    r3,
 ):
     """A D segment resumes with exact accepted IDs under the new version."""
     from areal.api.cli_args import GenerationHyperparameters
@@ -562,11 +648,15 @@ async def test_pd_interrupted_generation_keeps_token_logprob_version_alignment(
     from areal.infra import remote_inf_engine
     from areal.infra.pd import SESSION_INDEX_KEY
 
-    engine = remote_inf_engine.RemoteInfEngine(InferenceEngineConfig(), VLLMBackend())
+    engine = remote_inf_engine.RemoteInfEngine(
+        InferenceEngineConfig(return_routed_experts=r3), VLLMBackend()
+    )
     engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
     transport = PDTransport([PDEndpoint("p:1", 1)], [PDEndpoint("d:2", 1)])
     engine._pd_transport = transport
     requests = []
+    first_routes = np.arange(12, dtype=np.uint8).reshape(3, 2, 2)
+    second_routes = np.full((4, 2, 2), 99, dtype=np.uint8)
 
     async def generate(**kwargs):
         requests.append(copy.deepcopy(kwargs))
@@ -582,6 +672,11 @@ async def test_pd_interrupted_generation_keeps_token_logprob_version_alignment(
                             {"logprob": p} for p in ([-0.1, -0.2] if first else [-0.3])
                         ]
                     },
+                    "routed_experts": (
+                        _encode_routed_experts(first_routes if first else second_routes)
+                        if r3
+                        else None
+                    ),
                 }
             ]
         }
@@ -607,6 +702,12 @@ async def test_pd_interrupted_generation_keeps_token_logprob_version_alignment(
     assert response.output_tokens == [11, 12, 13]
     assert response.output_logprobs == [-0.1, -0.2, -0.3]
     assert response.output_versions == [0, 0, 1]
+    assert [r["return_routed_experts"] for r in requests] == [r3, r3]
+    if r3:
+        np.testing.assert_array_equal(
+            response.routed_experts,
+            np.concatenate((first_routes, second_routes[3:]), axis=0),
+        )
 
 
 @pytest.mark.asyncio
