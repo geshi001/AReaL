@@ -105,18 +105,24 @@ def main(args: list[str]) -> None:
             fallback_token_id = trainer.tokenizer.eos_token_id
         if fallback_token_id is None:
             fallback_token_id = 0
+        r3_shape = None
+        if config.rollout.return_routed_experts:
+            r3_config = trainer._resolve_actor_r3_moe_config()
+            r3_shape = (r3_config.num_moe_layers, r3_config.topk)
         workflow_path = "examples.swe.mlperf.workflow.MLPerfSWEWorkflow"
         trainer.train(
             workflow=workflow_path,
             workflow_kwargs={
                 "agent_kwargs": kwargs,
                 "fallback_token_id": fallback_token_id,
+                "r3_shape": r3_shape,
             },
             eval_workflow=workflow_path if valid_dataset is not None else None,
             eval_workflow_kwargs=(
                 {
                     "agent_kwargs": eval_kwargs,
                     "fallback_token_id": fallback_token_id,
+                    "r3_shape": r3_shape,
                 }
                 if valid_dataset is not None
                 else None
