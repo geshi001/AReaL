@@ -16,9 +16,12 @@ import uuid
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
+import orjson
+
 from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import AwexConfig, InferenceEngineConfig, vLLMConfig
 from areal.api.io_struct import WeightUpdateMeta
+from areal.engine.r3.preprocess import merge_pd_routed_experts
 from areal.infra.utils.http import arequest_with_retry
 from areal.utils.environ import is_single_controller
 from areal.utils.network import find_free_ports
@@ -108,8 +111,8 @@ def validate_pd(config, *, training: bool) -> None:
         raise ValueError("With rollout.pd, specify backend in each pool only")
     if rollout.pd.connector != "MooncakeConnectorV1":
         raise ValueError("PD currently supports Ascend MooncakeConnectorV1 only")
-    if rollout.use_lora or rollout.return_routed_experts:
-        raise ValueError("PD does not yet support LoRA or routed-expert capture")
+    if rollout.use_lora:
+        raise ValueError("PD does not yet support LoRA")
     tensor_sizes = {}
     cache_layouts = []
     for role in ("prefill", "decode"):
@@ -291,6 +294,7 @@ class PDTransport:
         session_index: int,
         version: int,
         timeout: float,
+        return_routed_experts: bool = False,
     ) -> dict:
         plan = self.plan(session_index)
         # Each partial segment is a fresh KV transfer, never reuse stale metadata.
@@ -300,6 +304,10 @@ class PDTransport:
         prefill["request_id"] = f"pd-p-{request_id}"
         params = prefill["sampling_params"]
         params.update(max_tokens=1, min_tokens=1)
+        if return_routed_experts:
+            params["routed_experts_prompt_start"] = 0
+            params["detokenize"] = False
+            params.pop("stop", None)
         params["extra_args"] = {
             "kv_transfer_params": {
                 "do_remote_decode": True,
@@ -327,6 +335,7 @@ class PDTransport:
                     },
                     max_retries=1,
                     timeout=timeout,
+                    **({"json_loads": orjson.loads} if return_routed_experts else {}),
                 )
             )
             while not task.done():
@@ -375,6 +384,20 @@ class PDTransport:
             decode = {**payload, "sampling_params": dict(payload["sampling_params"])}
             decode["request_id"] = f"pd-d-{request_id}"
             decode["sampling_params"]["extra_args"] = {"kv_transfer_params": transfer}
+            if return_routed_experts:
+                decode["sampling_params"]["routed_experts_prompt_start"] = (
+                    len(payload["token_ids"]) - 1
+                )
             # P's one generated token is transport metadata, NOT training output.
             result = await send(plan.decode, decode, plan.decode_dp_rank)
+            if return_routed_experts:
+                choice = result["choices"][0]
+                output_tokens = len(choice.get("token_ids") or [])
+                if output_tokens:
+                    choice["routed_experts"] = merge_pd_routed_experts(
+                        response["choices"][0]["routed_experts"],
+                        choice["routed_experts"],
+                        prompt_tokens=len(payload["token_ids"]),
+                        output_tokens=output_tokens,
+                    )
             return finish(result)

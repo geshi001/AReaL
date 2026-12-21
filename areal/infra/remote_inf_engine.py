@@ -1185,6 +1185,7 @@ class RemoteInfEngine(InferenceEngine):
                     session_index=session_index,
                     version=request_version,
                     timeout=self.config.request_timeout,
+                    return_routed_experts=self.config.return_routed_experts,
                 )
             else:
                 result = await arequest_with_retry(
