@@ -173,6 +173,7 @@ def test_preprocess_routed_experts_none_marks_invalid_without_fake_routing():
     )
 
     assert out["r3_routing_valid"].tolist() == [False]
+    assert out["routed_experts"].dtype == torch.int32
     assert torch.count_nonzero(out["routed_experts"]) == 0
 
 
@@ -188,3 +189,52 @@ def test_preprocess_routed_experts_single_expert_zero_row_is_valid():
 
     assert out["r3_routing_valid"].tolist() == [True]
     assert torch.count_nonzero(out["routed_experts"]) == 0
+
+
+@pytest.mark.parametrize("flatten", [False, True])
+def test_preprocess_native_uint8_matches_int32_layer_selection_and_padding(flatten):
+    from areal.infra.rpc.serialization import deserialize_value, serialize_value
+
+    raw = np.arange(3 * 5 * 2, dtype=np.uint8).reshape(3, 5, 2)
+    raw[2, 3, 1] = 255
+    if flatten:
+        raw = raw.reshape(3, -1)
+    kwargs = dict(
+        seq_lens=[4, 2, 3],
+        num_moe_layers=2,
+        topk=2,
+        moe_layer_indices=(1, 3),
+        max_seq_len=5,
+    )
+
+    out = preprocess_routed_experts_batch([raw, raw[:1], None], **kwargs)
+    reference = preprocess_routed_experts_batch(
+        [raw.astype(np.int32), raw[:1].astype(np.int32), None], **kwargs
+    )
+
+    assert out["routed_experts"].dtype == torch.uint8
+    assert out["routed_experts"][0, 2, 1, 1] == 255
+    assert out["r3_routing_valid"].tolist() == [True, True, False]
+    torch.testing.assert_close(
+        out["routed_experts"].int(), reference["routed_experts"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(out["r3_routing_valid"], reference["r3_routing_valid"])
+    restored = deserialize_value(serialize_value(out))
+    torch.testing.assert_close(
+        restored["routed_experts"], out["routed_experts"], rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("legacy_dtype,value", [(np.int32, -1), (np.uint16, 256)])
+def test_preprocess_mixed_routing_dtypes_preserves_legacy_int32(legacy_dtype, value):
+    native = np.full((2, 2, 2), 255, dtype=np.uint8)
+    legacy = np.full((2, 2, 2), value, dtype=legacy_dtype)
+
+    out = preprocess_routed_experts_batch(
+        [native, legacy], seq_lens=[3, 3], num_moe_layers=2, topk=2
+    )
+
+    assert out["routed_experts"].dtype == torch.int32
+    assert out["r3_routing_valid"].tolist() == [True, True]
+    assert torch.all(out["routed_experts"][0] == 255)
+    assert torch.all(out["routed_experts"][1] == value)
