@@ -1,0 +1,40 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 74ff86291..1cefd0121 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -18,13 +18,12 @@ requires = [
+     "setuptools>=64",
+     "setuptools-scm>=8",
+     "transformers==5.19.0",
+-    "torch-npu==2.13.0.post1+dev20261216",
++    "torch-npu===2.13.0.post1",
+     "torch==2.13.0+cpu",
+     "torchvision",
+     "wheel",
+     "msgpack",
+     "quart",
+-    "mindie-motor-coord==3.3.0.dev20261217",
+     "numba",
+     "xgrammar>=0.1.30",
+     "fastapi>=0.133.0,<0.137.0",
+diff --git a/requirements.txt b/requirements.txt
+index 2f5dea563..4d33aeb7f 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -14,7 +14,7 @@ psutil
+ setuptools>=64
+ setuptools-scm>=8
+ torch==2.13.0+cpu
+-torch-npu==2.13.0.post1+dev20261216
++torch-npu===2.13.0.post1
+ torchvision==0.28.0
+ torchaudio==2.11.0
+ triton-ascend===3.6.0+dev20261215
+@@ -26,7 +26,6 @@ compressed_tensors>=0.11.0
+ # Required for disaggregated prefill
+ msgpack
+ quart
+-mindie-motor-coord==3.3.0.dev20261217
+ 
+ # Required for N-gram speculative decoding
+ numba
