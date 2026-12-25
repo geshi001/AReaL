@@ -360,6 +360,30 @@ class TestTrainControllerRPCWrappers:
         assert "step_lr_scheduler" in engine_calls
 
 
+@pytest.mark.parametrize("step, force", [(None, False), (7, True)])
+def test_save_perf_tracer_sends_complete_payload_without_broadcast(
+    train_controller, ft_spec, step, force
+):
+    train_controller.initialize(role="train_worker", ft_spec=ft_spec)
+
+    train_controller.save_perf_tracer(step=step, force=force)
+
+    calls = [
+        call
+        for call in train_controller.scheduler.engine_calls
+        if call[1] == "save_perf_tracer"
+    ]
+    assert calls == [
+        (
+            worker.id,
+            "save_perf_tracer",
+            (train_controller._engine_name(rank),),
+            {"step": step, "force": force, "rpc_meta": {"broadcast": False}},
+        )
+        for rank, worker in enumerate(train_controller.workers)
+    ]
+
+
 class TestTrainControllerWeightManagement:
     """Tests for weight management operations."""
 
