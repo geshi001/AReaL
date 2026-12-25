@@ -40,7 +40,10 @@ async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch,
         engine_core=SimpleNamespace(call_utility_async=AsyncMock()),
     )
 
-    async def serve(*args):
+    derender = object()
+
+    async def serve(*args, derender_request):
+        assert derender_request is derender
         assert ids == {"pd-native": "pd-client"}
         await server._interrupt_pd_requests(llm)
         if fails:
@@ -53,7 +56,7 @@ async def test_pd_native_request_tracking_is_cleaned_after_response(monkeypatch,
         sampling_params=SimpleNamespace(extra_args={"kv_transfer_params": {}}),
     )
     call = server._capture_token_request_output_timing(
-        None, request, None, "pd-native", None, None
+        None, request, None, "pd-native", None, None, derender_request=derender
     )
     if fails:
         with pytest.raises(RuntimeError, match="response failed"):
@@ -1082,6 +1085,10 @@ def test_r3_response_encodes_once_without_json_roundtrip(monkeypatch, metrics_en
     """Large routed-expert payloads stay structured until the final response."""
     import json
 
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+        GenerateTokensResponse,
+    )
+
     from areal.engine.vllm_ext import areal_vllm_server as server
 
     loads = json.loads
@@ -1090,7 +1097,7 @@ def test_r3_response_encodes_once_without_json_roundtrip(monkeypatch, metrics_en
     )
     request_id = "r3-one-encode"
     routes = "QUJD" * 4096
-    response = server.GenerateResponse(
+    response = GenerateTokensResponse(
         request_id=request_id,
         choices=[{"index": 0, "token_ids": [42], "routed_experts": routes}],
     )
@@ -1126,12 +1133,16 @@ async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stre
     """Only non-streaming R3 calls bypass the already-encoded native response."""
     import inspect
 
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+        GenerateTokensResponse,
+    )
+
     from areal.engine.vllm_ext import areal_vllm_server as server
 
     monkeypatch.setenv("AREAL_VLLM_ENABLE_PER_REQUEST_METRICS", "0")
     original = server.JSONResponse({"native": True})
     native = AsyncMock(return_value=original)
-    structured = server.GenerateResponse(
+    structured = GenerateTokensResponse(
         request_id="r3-fast-path", choices=[{"index": 0, "token_ids": [42]}]
     )
     serving = AsyncMock(return_value=structured)
@@ -1142,7 +1153,7 @@ async def test_r3_generate_fast_path_preserves_other_modes(monkeypatch, r3, stre
         app=SimpleNamespace(
             state=SimpleNamespace(
                 vllm_config=SimpleNamespace(
-                    model_config=SimpleNamespace(
+                    aux_output_config=SimpleNamespace(
                         enable_return_routed_experts=r3,
                     )
                 ),
@@ -1178,7 +1189,7 @@ async def test_r3_generate_error_preserves_status_and_pd_active_count(monkeypatc
         app=SimpleNamespace(
             state=SimpleNamespace(
                 vllm_config=SimpleNamespace(
-                    model_config=SimpleNamespace(enable_return_routed_experts=True)
+                    aux_output_config=SimpleNamespace(enable_return_routed_experts=True)
                 ),
                 serving_tokens=SimpleNamespace(
                     serve_tokens=AsyncMock(return_value=error)

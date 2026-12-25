@@ -27,7 +27,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
 )
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
-    GenerateResponse,
+    GenerateResponseBase,
 )
 from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
@@ -344,6 +344,7 @@ async def _capture_token_request_output_timing(
     request_id,
     model_name,
     request_metadata,
+    derender_request=None,
 ):
     """Capture final RequestOutput metrics for token-in/token-out responses."""
     final_res_batch: list[Any] = []
@@ -364,6 +365,7 @@ async def _capture_token_request_output_timing(
             request_id,
             model_name,
             request_metadata,
+            derender_request=derender_request,
         )
         _record_request_timing(request_id, final_res_batch)
         return response
@@ -684,7 +686,7 @@ async def _wait_if_paused():
 
 def _attach_request_timing(response: Any) -> Any:
     """Export timing in both the response and the existing instance log."""
-    structured = isinstance(response, GenerateResponse)
+    structured = isinstance(response, GenerateResponseBase)
     if not _per_request_metrics_enabled():
         return ORJSONResponse(response.model_dump()) if structured else response
     if not structured and not isinstance(response, JSONResponse):
@@ -806,7 +808,7 @@ async def generate(request: GenerateRequest, raw_request: Request):
     try:
         if (
             not request.stream
-            and raw_request.app.state.vllm_config.model_config.enable_return_routed_experts
+            and raw_request.app.state.vllm_config.aux_output_config.enable_return_routed_experts
         ):
             response = await raw_request.app.state.serving_tokens.serve_tokens(
                 request, raw_request
