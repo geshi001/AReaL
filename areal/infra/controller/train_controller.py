@@ -768,7 +768,21 @@ class TrainController:
         run_async_task(_call)
 
     def save_perf_tracer(self, step: int | None = None, force: bool = False) -> None:
-        self._custom_function_call("save_perf_tracer", step=step, force=force)
+        async def _call():
+            tasks = [
+                self.scheduler.async_call_engine(
+                    worker.id,
+                    "save_perf_tracer",
+                    self._engine_name(rank),
+                    step=step,
+                    force=force,
+                    rpc_meta={"broadcast": False},
+                )
+                for rank, worker in enumerate(self.workers)
+            ]
+            await asyncio.gather(*tasks)
+
+        run_async_task(_call)
 
     def prepare_batch(
         self,
