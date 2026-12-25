@@ -997,6 +997,7 @@ def grpo_loss_fn(
     old_logp = input_data["logprobs"]
     advantages = input_data["advantages"]
     denominator_mask = input_data["loss_mask"].bool()
+    unfiltered_mask = denominator_mask
     filtered_token_count = None
     if seq_logprob_error_threshold is not None:
         denominator_mask = _sequence_logprob_error_mask(
@@ -1026,7 +1027,7 @@ def grpo_loss_fn(
 
     if prox_logp_method == PROX_LOGP_METHOD_REUSE:
         with stats_tracker.disable_scope():
-            log_train_inference_stats(prox_logp, old_logp, denominator_mask)
+            log_train_inference_stats(prox_logp, old_logp, unfiltered_mask)
 
     # Compare sampled-token probabilities from the rollout behavior policy and
     # the exact proximal policy before M2PO or rollout correction changes the
