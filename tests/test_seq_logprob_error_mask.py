@@ -315,12 +315,20 @@ def test_training_forward_filter_matches_precomputed_loss_and_gradient(
     reference_loss = grpo_loss_fn(
         reference_logp, torch.zeros_like(logp), reference, **common
     )
+    metric_mask = deferred["loss_mask"].bool().clone()
+    log_train_inference_stats = MagicMock()
+    monkeypatch.setattr(
+        actor_module, "log_train_inference_stats", log_train_inference_stats
+    )
     deferred_loss, count = grpo_loss_fn(
         deferred_logp,
         torch.zeros_like(logp),
         deferred,
         seq_logprob_error_threshold=2.0,
         **common,
+    )
+    torch.testing.assert_close(
+        log_train_inference_stats.call_args.args[2], metric_mask, rtol=0, atol=0
     )
     torch.testing.assert_close(deferred_loss, reference_loss, rtol=1e-6, atol=1e-7)
     torch.testing.assert_close(
