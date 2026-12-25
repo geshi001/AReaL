@@ -1,0 +1,254 @@
+diff --git a/vllm/distributed/aux_output_connector/connector.py b/vllm/distributed/aux_output_connector/connector.py
+index 1e5db6fde0..c42ed6f9bc 100644
+--- a/vllm/distributed/aux_output_connector/connector.py
++++ b/vllm/distributed/aux_output_connector/connector.py
+@@ -61,6 +61,7 @@ class AuxOutputSchedulerConnector:
+     ) -> None:
+         # Number of hashes already sent to the worker for each active request.
+         self._sent_hash_counts: dict[str, int] = {}
++        self._capture_starts: dict[str, int] = {}
+         # Terminal events are delivered with the next connector metadata.
+         self._finished_requests: dict[str, PackedBlockHashes | None] = {}
+         self._generation = 0
+@@ -74,6 +75,7 @@ class AuxOutputSchedulerConnector:
+             OrderedDict()
+         )
+         self._loading: dict[str, set[ExternalBlockHash]] = {}
++        self._has_external_kv = kv_connector is not None
+         self._capacity = kv_cache_manager.kv_cache_config.num_blocks * (
+             2 if kv_connector else 1
+         )
+@@ -91,6 +93,7 @@ class AuxOutputSchedulerConnector:
+         for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+             self._sent_hash_counts.setdefault(request_id, 0)
+             request = requests[request_id]
++            self._capture_starts.setdefault(request_id, request.num_computed_tokens)
+             packed = self._take_new_hashes(
+                 request, request.num_computed_tokens + num_tokens
+             )
+@@ -136,19 +139,30 @@ class AuxOutputSchedulerConnector:
+         return metadata
+ 
+     def max_cache_hit(self, request: Request) -> int:
++        assert request.sampling_params is not None
++        output_start = min(
++            max(request.sampling_params.routed_experts_prompt_start, 0),
++            request.num_prompt_tokens,
++        )
+         num_blocks = 0
+         for block, keys in self._kv_blocks(request.block_hashes):
+-            if block in self._kv_cached:
+-                self._kv_cached.move_to_end(block)
+-            elif not self._gpu_cached(keys[-1]):
+-                break
++            if (num_blocks + 1) * self._block_size > output_start:
++                if block in self._kv_cached:
++                    self._kv_cached.move_to_end(block)
++                elif self._has_external_kv or not self._gpu_cached(keys[-1]):
++                    break
+             num_blocks += 1
+-        return min(num_blocks * self._block_size, request.num_tokens - 1)
++        return min(
++            max(num_blocks * self._block_size, output_start), request.num_tokens - 1
++        )
+ 
+     def cap_external_hit(
+         self, request: Request, num_local: int, num_external: int
+     ) -> int:
+         num_hit = num_local + num_external
++        assert request.sampling_params is not None
++        if num_hit <= request.sampling_params.routed_experts_prompt_start:
++            return num_external
+         if num_hit % self._block_size == 0 and num_hit <= self.max_cache_hit(request):
+             return num_external
+         return 0
+@@ -217,8 +231,15 @@ class AuxOutputSchedulerConnector:
+         """Queue a request's terminal event and final block hashes."""
+         request_id = request.request_id
+         self._loading.pop(request_id, None)
++        capture_start = self._capture_starts.pop(
++            request_id, request.num_computed_tokens if self._has_external_kv else 0
++        )
+         num_blocks = request.num_computed_tokens // self._block_size
+-        for block, keys in islice(self._kv_blocks(request.block_hashes), num_blocks):
++        for index, (block, keys) in enumerate(
++            islice(self._kv_blocks(request.block_hashes), num_blocks)
++        ):
++            if self._has_external_kv and index * self._block_size < capture_start:
++                continue
+             if block not in self._kv_cached and self._gpu_cached(keys[-1]):
+                 self._kv_cached[block] = keys
+                 self._retained_hashes.extend(keys)
+@@ -253,6 +274,7 @@ class AuxOutputSchedulerConnector:
+         """Start a new auxiliary output namespace after a prefix-cache reset."""
+         # The worker drops temporary state on generation changes; resend hashes.
+         self._sent_hash_counts.clear()
++        self._capture_starts.clear()
+         self._finished_requests.clear()
+         self._generation += 1
+         self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
+diff --git a/vllm/distributed/aux_output_connector/routed_experts.py b/vllm/distributed/aux_output_connector/routed_experts.py
+index de8b3b3dc0..05a3f58bf6 100644
+--- a/vllm/distributed/aux_output_connector/routed_experts.py
++++ b/vllm/distributed/aux_output_connector/routed_experts.py
+@@ -22,6 +22,7 @@ class _RequestTail:
+     slot: int
+     block_start: int
+     length: int = 0
++    offset: int = 0
+ 
+ 
+ class RoutedExpertsBuffer:
+@@ -42,16 +43,19 @@ class RoutedExpertsBuffer:
+         max_step_blocks = (
+             max_num_batched_tokens + block_size - 1
+         ) // block_size + max_num_seqs
+-        # In-flight full blocks plus one incomplete tail per active request.
+-        max_blocks = max_concurrent_batches * max_step_blocks + max_num_seqs
++        # In-flight full blocks plus a partial prefix and tail per active request.
++        max_blocks = max_concurrent_batches * max_step_blocks + 2 * max_num_seqs
+         self._rows: np.ndarray = np.empty(
+             (max_blocks, block_size, *shape_per_token), dtype=dtype
+         )
+         self._free_slots = list(range(len(self._rows) - 1, -1, -1))
+         self._owned_slots: dict[int, int] = {}
+         self._requests: dict[Hashable, _RequestTail] = {}
++        self._prefixes: dict[Hashable, _RequestTail] = {}
+ 
+-    def _tail(self, request_id: Hashable, block_start: int) -> _RequestTail:
++    def _tail(
++        self, request_id: Hashable, block_start: int, offset: int
++    ) -> _RequestTail:
+         tail = self._requests.get(request_id)
+         if tail is not None:
+             assert tail.block_start == block_start, (
+@@ -61,7 +65,9 @@ class RoutedExpertsBuffer:
+             )
+             return tail
+         assert self._free_slots, "auxiliary output block pool is exhausted"
+-        tail = _RequestTail(self._free_slots.pop(), block_start)
++        tail = _RequestTail(
++            self._free_slots.pop(), block_start, length=offset, offset=offset
++        )
+         self._requests[request_id] = tail
+         return tail
+ 
+@@ -93,7 +99,7 @@ class RoutedExpertsBuffer:
+                 offset += self.block_size
+                 continue
+ 
+-            tail = self._tail(request_id, block_start)
++            tail = self._tail(request_id, block_start, local_start)
+             assert local_start == tail.length, (
+                 "auxiliary output capture is not contiguous: "
+                 f"request={request_id}, expected={block_start + tail.length}, "
+@@ -109,10 +115,13 @@ class RoutedExpertsBuffer:
+             tail.length += count
+             offset += count
+             if tail.length == self.block_size:
+-                block = self._rows[tail.slot]
+                 del self._requests[request_id]
+-                self._owned_slots[id(block)] = tail.slot
+-                completed.append((block_start, block))
++                if tail.offset:
++                    self._prefixes[request_id] = tail
++                else:
++                    block = self._rows[tail.slot]
++                    self._owned_slots[id(block)] = tail.slot
++                    completed.append((block_start, block))
+ 
+         return completed
+ 
+@@ -125,9 +134,23 @@ class RoutedExpertsBuffer:
+     ) -> np.ndarray:
+         """Copy rows from unkeyed full blocks and the incomplete tail."""
+         blocks = list(pending_blocks)
++        prefix = self._prefixes.get(request_id)
++        if prefix is not None and token_start < prefix.block_start + prefix.length:
++            blocks.insert(
++                0,
++                (
++                    prefix.block_start + prefix.offset,
++                    self._rows[prefix.slot, prefix.offset : prefix.length],
++                ),
++            )
+         tail = self._requests.get(request_id)
+         if tail is not None:
+-            blocks.append((tail.block_start, self._rows[tail.slot, : tail.length]))
++            blocks.append(
++                (
++                    tail.block_start + tail.offset,
++                    self._rows[tail.slot, tail.offset : tail.length],
++                )
++            )
+         first = blocks[0][0] if blocks else token_start
+         available = sum(len(block) for _, block in blocks)
+         assert first <= token_start and token_end <= first + available, (
+@@ -158,9 +181,13 @@ class RoutedExpertsBuffer:
+         tail = self._requests.pop(request_id, None)
+         if tail is not None:
+             self._free_slots.append(tail.slot)
++        prefix = self._prefixes.pop(request_id, None)
++        if prefix is not None:
++            self._free_slots.append(prefix.slot)
+ 
+     def reset(self) -> None:
+         self._requests.clear()
++        self._prefixes.clear()
+         self._owned_slots.clear()
+         self._free_slots[:] = range(len(self._rows) - 1, -1, -1)
+ 
+diff --git a/vllm/distributed/aux_output_connector/worker.py b/vllm/distributed/aux_output_connector/worker.py
+index 9f215bf4d6..1569588789 100644
+--- a/vllm/distributed/aux_output_connector/worker.py
++++ b/vllm/distributed/aux_output_connector/worker.py
+@@ -44,6 +44,7 @@ class _WorkerRequestState:
+     aux_output_keys: list[str] = field(default_factory=list)
+     pending_blocks: list[tuple[int, np.ndarray]] = field(default_factory=list)
+     capture_cursor: int | None = None
++    capture_start: int | None = None
+     scheduled_cursor: int = 0
+     emit_cursor: int = 0
+     pending_outputs: int = 0
+@@ -235,6 +236,7 @@ class AuxOutputWorkerConnector:
+             capture_cursor = state.capture_cursor
+             if capture_cursor is None:
+                 capture_cursor = capture_start
++                state.capture_start = capture_start
+ 
+             assert capture_start >= capture_cursor, (
+                 "auxiliary output capture moved backwards"
+@@ -268,6 +270,22 @@ class AuxOutputWorkerConnector:
+ 
+         for request_id, emit_start, token_end in materialize_outputs:
+             state = self._requests[request_id]
++            output_start = emit_start
++            assert state.capture_start is not None
++            prefix_end = min(
++                (state.capture_start + block_size - 1) // block_size * block_size,
++                token_end,
++            )
++            prefix = None
++            if state.capture_start <= emit_start < prefix_end:
++                prefix = buffer.read(
++                    request_id, emit_start, prefix_end, state.pending_blocks
++                )
++                emit_start = prefix_end
++                if emit_start == token_end:
++                    outputs[request_id] = AuxRequestOutput(output_start, prefix)
++                    state.emit_cursor = token_end
++                    continue
+             stored_end = (
+                 min(token_end // block_size, len(state.aux_output_keys)) * block_size
+             )
+@@ -290,7 +308,9 @@ class AuxOutputWorkerConnector:
+                 rows = buffer.read(
+                     request_id, emit_start, token_end, state.pending_blocks
+                 )
+-            outputs[request_id] = AuxRequestOutput(emit_start, rows)
++            if prefix is not None:
++                rows = np.concatenate((prefix, rows))
++            outputs[request_id] = AuxRequestOutput(output_start, rows)
+             state.emit_cursor = token_end
+         return outputs
+ 
