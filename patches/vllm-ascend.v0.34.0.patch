@@ -38,3 +38,22 @@ index 2f5dea563..4d33aeb7f 100644
  
  # Required for N-gram speculative decoding
  numba
+diff --git a/vllm_ascend/device_allocator/sleep_mem_optimized.py b/vllm_ascend/device_allocator/sleep_mem_optimized.py
+index ca7b541b7..1be9bb4c9 100644
+--- a/vllm_ascend/device_allocator/sleep_mem_optimized.py
++++ b/vllm_ascend/device_allocator/sleep_mem_optimized.py
+@@ -111,6 +111,14 @@ class AclGraphSleepWakeupManager:
+ 
+     @staticmethod
+     def reset_model_runner_graph_manager(model_runner: Any) -> None:
++        speculator = getattr(model_runner, "speculator", None)
++        if speculator is not None:
++            from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
++
++            for manager in vars(speculator).values():
++                if isinstance(manager, CudaGraphManager):
++                    manager.graphs.clear()
++                    manager._graphs_captured = False
+         manager = getattr(model_runner, "cudagraph_manager", None)
+         if manager is None:
+             return
