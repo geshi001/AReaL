@@ -1,0 +1,177 @@
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
+index c22e70b..239cf55 100644
+--- a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
+@@ -100,6 +100,29 @@ class GenerateRequest(BaseModel):
+     features: MultiModalFeatures | None = None
+     """Multimodal hashes and placeholder positions (populated for MM inputs)."""
+ 
++    content_parts: list[dict[str, Any]] | None = None
++    """Raw multimodal input; server resolves media. Mutually exclusive
++    with ``features``."""
++
++    @model_validator(mode="after")
++    def _check_mm_fields_exclusive(self) -> "GenerateRequest":
++        if self.content_parts and self.features:
++            raise ValueError("content_parts and features are mutually exclusive")
++        return self
++
++    expected_token_ids: list[int] | None = None
++    """AReaL extension: the exact prompt the caller records and trains on.
++
++    ``token_ids`` carries one unexpanded placeholder per media item, because
++    the multimodal renderer expands placeholders itself. This field carries the
++    caller's locally expanded prompt instead. The server refuses to generate
++    unless the fully preprocessed engine prompt equals it, so a processor
++    mismatch between caller and server surfaces as a failed request rather than
++    as silently divergent behavior and training prompts.
++
++    When omitted, no exact-token assertion is performed.
++    """
++
+     sampling_params: SamplingParams
+     """The sampling parameters for the model."""
+ 
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+index 34e9eae..7f0d8d5 100644
+--- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+@@ -14,6 +14,7 @@ import pybase64 as base64
+ from fastapi import Request
+ 
+ from vllm.engine.protocol import EngineClient
++from vllm.entrypoints.chat_utils import AsyncMultiModalItemTracker
+ from vllm.entrypoints.generate.base.serving import (
+     GenerateBaseServing,
+     clamp_prompt_logprobs,
+@@ -33,7 +34,7 @@ from vllm.entrypoints.openai.engine.protocol import (
+ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, should_include_usage
+ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+-from vllm.inputs import EngineInput, mm_input
++from vllm.inputs import EngineInput, TokensPrompt, mm_input
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+ from vllm.multimodal.inputs import (
+@@ -57,6 +58,40 @@ from .protocol import (
+ 
+ logger = init_logger(__name__)
+ 
++# Tokens of context shown on either side of an exact-token mismatch. Enough to
++# identify where the sequences part without echoing the prompt into logs.
++_MISMATCH_WINDOW = 8
++
++
++def _describe_prompt_mismatch(
++    expected: GenericSequence[int],
++    actual: GenericSequence[int],
++    request: GenerateRequest,
++    engine_input: EngineInput,
++) -> str:
++    """Locate an exact-token mismatch without echoing the whole prompt."""
++    shorter = min(len(expected), len(actual))
++    divergence = shorter
++    for i in range(shorter):
++        if expected[i] != actual[i]:
++            divergence = i
++            break
++
++    lo = max(0, divergence - _MISMATCH_WINDOW // 2)
++    hi = divergence + _MISMATCH_WINDOW
++    placeholders = engine_input.get("mm_placeholders") or {}
++    return (
++        "[areal-exact-token] Rendered prompt does not match "
++        "expected_token_ids. "
++        f"expected_len={len(expected)} actual_len={len(actual)} "
++        f"first_divergence={divergence} "
++        f"expected[{lo}:{hi}]={list(expected[lo:hi])} "
++        f"actual[{lo}:{hi}]={list(actual[lo:hi])} "
++        f"media_items={len(request.content_parts or ())} "
++        "placeholders="
++        f"{ {modality: len(v) for modality, v in placeholders.items()} }"
++    )
++
+ 
+ class ServingTokens(GenerateBaseServing):
+     """Provides Tokens IN <> Tokens OUT functionality to vLLM API."""
+@@ -143,7 +178,37 @@ class ServingTokens(GenerateBaseServing):
+             return self.create_error_response(e)
+ 
+         engine_input: EngineInput
+-        if features := request.features:
++        if request.content_parts:
++            tracker = AsyncMultiModalItemTracker(self.model_config)
++            mm_parser = tracker.create_parser()
++            for part in request.content_parts:
++                ptype = part.get("type", "")
++                url = part.get("url")
++                uuid = part.get("uuid")
++                if ptype == "image_url":
++                    mm_parser.parse_image(url, uuid)
++                elif ptype == "audio_url":
++                    mm_parser.parse_audio(url, uuid)
++                elif ptype == "video_url":
++                    mm_parser.parse_video(url, uuid)
++                else:
++                    return self.create_error_response(
++                        f"Unsupported content_parts type: {ptype!r}"
++                    )
++            mm_data, mm_uuids = await tracker.resolve_items()
++
++            prompt = TokensPrompt(prompt_token_ids=request.token_ids)
++            if mm_data:
++                prompt["multi_modal_data"] = mm_data
++            if mm_uuids:
++                prompt["multi_modal_uuids"] = mm_uuids
++            if request.cache_salt:
++                prompt["cache_salt"] = request.cache_salt
++
++            (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
++                [prompt]
++            )
++        elif features := request.features:
+             # Convert PlaceholderRangeInfo → PlaceholderRange per modality.
+             mm_placeholders: dict[str, list[PlaceholderRange]] = {
+                 modality: [
+@@ -213,6 +278,24 @@ class ServingTokens(GenerateBaseServing):
+             else await self._get_trace_headers(raw_request.headers)
+         )
+ 
++        if request.expected_token_ids is not None:
++            actual_prompt_ids = engine_input.get("prompt_token_ids")
++            if actual_prompt_ids is None:
++                return self.create_error_response(
++                    "[areal-exact-token] Cannot verify expected_token_ids: "
++                    "this request produced no prompt_token_ids, so the "
++                    "sequence the engine would run is unknown."
++                )
++            if list(actual_prompt_ids) != list(request.expected_token_ids):
++                return self.create_error_response(
++                    _describe_prompt_mismatch(
++                        request.expected_token_ids,
++                        actual_prompt_ids,
++                        request,
++                        engine_input,
++                    )
++                )
++
+         # Extract data_parallel_rank from header (router can inject it)
+         data_parallel_rank = self._get_data_parallel_rank(raw_request)
+ 
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 476f53d..9f93362 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1840,6 +1840,12 @@ class EngineCoreProc(EngineCore):
+             for client_index, req_ids in by_client.items():
+                 self._send_abort_outputs_to_client(list(req_ids), client_index)
+ 
++    def abort_requests_with_outputs(self, request_ids: list[str]) -> None:
++        aborted_reqs = self.scheduler.finish_requests(
++            request_ids, RequestStatus.FINISHED_ABORTED
++        )
++        self._send_abort_outputs(aborted_reqs)
++
+ 
+ class DPEngineCoreProc(EngineCoreProc):
+     """ZMQ-wrapper for running EngineCore in background process
