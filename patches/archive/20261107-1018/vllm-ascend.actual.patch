@@ -1,0 +1,523 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+index 3b831c74b..7bfdc7659 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py
+@@ -1573,6 +1573,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+     # Scheduler Side Methods
+     ############################################################
+ 
++    def on_new_request(self, request: "Request") -> None:
++        assert self.connector_scheduler is not None
++        self.connector_scheduler.on_new_request(request)
++
+     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+         assert self.connector_scheduler is not None
+         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+@@ -1844,6 +1848,13 @@ class MooncakeConnectorScheduler:
+             request.max_tokens = 1
+             params["_p_side_truncated"] = True
+ 
++    def on_new_request(self, request: "Request") -> None:
++        # Truncate before local prefix-cache lookup so its hit count stays
++        # consistent with the prompt length used by the scheduler.
++        params = request.kv_transfer_params
++        if params is not None and params.get("do_remote_decode") and self.need_truncate:
++            self._truncate_request_for_prefill(request)
++
+     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+         """
+         For remote prefill, pull all prompt blocks from remote
+@@ -1876,9 +1887,6 @@ class MooncakeConnectorScheduler:
+             if count > 0:
+                 return count, True
+ 
+-        if params is not None and params.get("do_remote_decode") and self.need_truncate:
+-            self._truncate_request_for_prefill(request)
+-
+         # No remote prefill for this request.
+         return 0, False
+ 
+@@ -1972,8 +1980,11 @@ class MooncakeConnectorScheduler:
+                 empty_block_ids,
+                 0,
+             )
++            self._reqs_in_batch.add(request.request_id)
+             params["do_remote_prefill"] = False
+-            return False, None
++            # Keep the scheduler active until the empty receive acknowledges
++            # the producer; otherwise an abort can strand its exported blocks.
++            return True, None
+ 
+         if not params.get("do_remote_decode") or request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
+             return False, None
+@@ -3386,8 +3397,8 @@ class MooncakeConnectorWorker:
+ 
+             num_group_pulls = self._get_attention_group_num_need_pulls(group_spec, prefill_tp_size)
+             num_key_value_heads = self._get_attention_group_num_key_value_heads(group_spec)
+-            if has_mamba_group and num_key_value_heads == 1 and num_group_pulls == 1:
+-                # A single-KV-head attention cache is replicated across P TP
++            if has_mamba_group and num_key_value_heads <= self.tp_size and num_group_pulls == 1:
++                # The attention cache is replicated across P TP
+                 # ranks. Keep its request-level replica choice inside this D
+                 # rank's Mamba/KDA rank group. Otherwise another D rank can
+                 # select the same P rank for attention while its owner pulls
+diff --git a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+index 7cf309b0e..353017503 100644
+--- a/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
++++ b/vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py
+@@ -5,6 +5,8 @@ class GlobalTE:
+     def __init__(self):
+         self.transfer_engine = None
+         self.is_register_buffer: bool = False
++        self.registered_buffers: list[tuple[int, int]] = []
++        self.suspended_buffers: dict[int, int] = {}
+         self.transfer_engine_lock = threading.Lock()
+         self.register_buffer_lock = threading.Lock()
+ 
+@@ -38,6 +40,29 @@ class GlobalTE:
+                 if ret_value != 0:
+                     raise RuntimeError("Mooncake memory registration failed.")
+             self.is_register_buffer = True
++            self.registered_buffers = list(zip(ptrs, sizes))
++
++    def suspend(self):
++        """Unpin quiescent KV regions before the allocator unmaps them."""
++        with self.register_buffer_lock:
++            if not self.is_register_buffer:
++                return
++            for ptr, size in self.registered_buffers:
++                if ptr in self.suspended_buffers:
++                    continue
++                if self.transfer_engine.unregister_memory(ptr) != 0:
++                    raise RuntimeError("Mooncake memory unregistration failed.")
++                self.suspended_buffers[ptr] = size
++            self.is_register_buffer = False
++
++    def resume(self):
++        """Restore registrations only after the KV allocations are mapped."""
++        with self.register_buffer_lock:
++            for ptr, size in list(self.suspended_buffers.items()):
++                if self.transfer_engine.register_memory(ptr, size) != 0:
++                    raise RuntimeError("Mooncake memory registration failed.")
++                del self.suspended_buffers[ptr]
++            self.is_register_buffer = bool(self.registered_buffers)
+ 
+ 
+ global_te = GlobalTE()
+diff --git a/vllm_ascend/ops/fused_moe/fused_moe.py b/vllm_ascend/ops/fused_moe/fused_moe.py
+index 9a1ac55cc..07ccc5a59 100644
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -43,7 +43,12 @@ from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
+ from vllm_ascend.lora.fused_moe import sync_lora_context
+ from vllm_ascend.ops.activation import AscendSituAndMul, SituActivationConfig
+ from vllm_ascend.ops.fused_moe.experts_selector import select_experts, zero_experts_compute
+-from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult, setup_moe_comm_method
++from vllm_ascend.ops.fused_moe.moe_comm_method import (
++    AllGatherCommImpl,
++    FusedExpertsResult,
++    get_moe_comm_method,
++    setup_moe_comm_method,
++)
+ from vllm_ascend.ops.fused_moe.moe_runtime_args import build_fused_experts_input
+ from vllm_ascend.quantization.methods.base import get_moe_num_logical_experts
+ from vllm_ascend.quantization.quant_type import QuantType
+@@ -212,15 +217,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+             tid2eid=self.tid2eid,
+             input_ids=input_ids,
+         )
+-        try:
+-            _vllm_config = get_current_vllm_config()
+-        except AssertionError:
+-            _vllm_config = None
+-        model_config = None if _vllm_config is None else _vllm_config.model_config
+-        if model_config is not None and model_config.enable_return_routed_experts:
+-            capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
+-            if capturer is not None:
+-                capturer.capture(layer_id=layer.layer_id, topk_ids=topk_ids)
++        capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
++        if capturer is not None:
++            capturer.capture(layer_id=layer._ascend_routed_experts_layer_id, topk_ids=topk_ids)
+ 
+         if zero_expert_num > 0 and zero_expert_type is not None:
+             topk_ids, topk_weights, zero_expert_result = zero_experts_compute(
+@@ -490,6 +489,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+                 self._promote_attr_to_buffer("load_counter")
+ 
+         setup_moe_comm_method(self.moe_config)
++        alltoall_comm = get_moe_comm_method(MoECommType.ALLTOALL)
++        if alltoall_comm is not None:
++            expert_ids_per_ep_rank = getattr(alltoall_comm.token_dispatcher, "expert_ids_per_ep_rank", None)
++            if expert_ids_per_ep_rank is not None:
++                self.routed_experts.register_buffer(
++                    "expert_ids_per_ep_rank",
++                    expert_ids_per_ep_rank,
++                    persistent=False,
++                )
+         if self.multistream_overlap_shared_expert:
+             # Wrap the quant_method's process_weights_after_loading to validate that
+             # splitting shared expert computation (gate_up projection + activation,
+diff --git a/vllm_ascend/ops/gdn_attn_builder.py b/vllm_ascend/ops/gdn_attn_builder.py
+index c08fd343c..4b964121d 100644
+--- a/vllm_ascend/ops/gdn_attn_builder.py
++++ b/vllm_ascend/ops/gdn_attn_builder.py
+@@ -282,6 +282,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+             device=device,
+         )
+ 
++    def build_for_cudagraph_capture(
++        self,
++        common_attn_metadata: CommonAttentionMetadata,
++    ) -> GDNAttentionMetadata:
++        # Recapture after sleep can inherit flags from paused real prefills.
++        # GDN full graphs are decode-only and must use stable decode buffers.
++        metadata = common_attn_metadata.replace(
++            is_prefilling=torch.zeros(common_attn_metadata.num_reqs, dtype=torch.bool, device="cpu"),
++        )
++        return super().build_for_cudagraph_capture(metadata)
++
+     def _init_reorder_batch_threshold(
+         self,
+         reorder_batch_threshold: int | None = 1,
+diff --git a/vllm_ascend/spec_decode/extract_hidden_states_proposer.py b/vllm_ascend/spec_decode/extract_hidden_states_proposer.py
+index 08009879e..10bc092f3 100644
+--- a/vllm_ascend/spec_decode/extract_hidden_states_proposer.py
++++ b/vllm_ascend/spec_decode/extract_hidden_states_proposer.py
+@@ -97,7 +97,6 @@ class AscendExtractHiddenStatesProposer(ExtractHiddenStatesProposer):
+                 num_tokens=num_tokens_padded,
+                 is_draft_model=True,
+                 cudagraph_mode=cudagraph_mode,
+-                allow_dp_padding=use_cudagraphs,
+             )
+ 
+             if num_tokens_across_dp is not None:
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 5902dffd2..0f358f96e 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -23,7 +23,7 @@ import sys
+ import time
+ from collections import defaultdict
+ from collections.abc import Callable
+-from contextlib import contextmanager, nullcontext
++from contextlib import AbstractContextManager, contextmanager, nullcontext
+ from copy import copy, deepcopy
+ from dataclasses import dataclass, replace
+ from functools import partial
+@@ -173,7 +173,6 @@ from vllm_ascend.utils import (
+     AscendDeviceType,
+     calc_split_factor,
+     check_gdn_layer,
+-    embedding_tp_enable,
+     enable_sfa_dcp_replicated_indexer,
+     enable_sp,
+     enable_sp_by_pass,
+@@ -183,7 +182,6 @@ from vllm_ascend.utils import (
+     is_hidden_state_cache_spec,
+     kv_cache_spec_uses_sparse_sfa_c8,
+     lmhead_tp_enable,
+-    oproj_tp_enable,
+     set_potential_max_tokens,
+     should_skip_allreduce_across_dp_group,
+ )
+@@ -204,6 +202,7 @@ from vllm_ascend.ascend_forward_context import (  # isort: skip
+     set_mc2_mask,
+     set_mc2_tokens_capacity,
+     set_moe_quant_mismatch,
++    use_cann_megamoe,
+ )
+ 
+ from vllm.model_executor.models.interfaces import supports_multimodal_pruning
+@@ -711,7 +710,6 @@ class NPUModelRunner(GPUModelRunner):
+         num_tokens: int,
+         is_draft_model: bool = False,
+         cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+-        allow_dp_padding: bool = False,
+     ) -> tuple[int, torch.Tensor | None, CUDAGraphMode]:
+         # TODO: In vLLM, the only thing that needs to be synced is num_tokens, but in
+         # our case, we still need to sync the other two flags as well. So we need to
+@@ -737,7 +735,35 @@ class NPUModelRunner(GPUModelRunner):
+         synced_cudagraph_mode = CUDAGraphMode(_post_process_cudagraph_mode(packed_tensor))
+ 
+         # Create a tensor for num_tokens_after_padding
+-        if allow_dp_padding or is_draft_model:
++        comm_method = select_moe_comm_method(max_tokens_across_dp, self.vllm_config)
++        needs_uniform_moe_input = comm_method in {MoECommType.ALLGATHER, MoECommType.MC2}
++        needs_uniform_mega_moe_input = comm_method == MoECommType.FUSED_MC2 and use_cann_megamoe(self.vllm_config)
++        finegrained_tp = self.ascend_config.finegrained_tp_config
++        needs_finegrained_tp = any(
++            size > 1
++            for size in (
++                finegrained_tp.oproj_tensor_parallel_size,
++                finegrained_tp.lmhead_tensor_parallel_size,
++                finegrained_tp.embedding_tensor_parallel_size,
++                finegrained_tp.mlp_tensor_parallel_size,
++                finegrained_tp.olora_tensor_parallel_size,
++            )
++        )
++        # Routing capture assumes padding is at the end of the full DP batch,
++        # not inside each SP shard after MC2 prepare.
++        needs_uniform_routing_capture = self.vllm_config.model_config.enable_return_routed_experts
++        # Graph replay, these MoE paths and cross-DP fine-grained TP require
++        # uniform runner inputs.
++        # Draft models retain their padding until their communication policy
++        # is selected independently.
++        if (
++            synced_cudagraph_mode != CUDAGraphMode.NONE
++            or is_draft_model
++            or needs_uniform_moe_input
++            or needs_uniform_mega_moe_input
++            or needs_finegrained_tp
++            or needs_uniform_routing_capture
++        ):
+             num_tokens_after_padding = torch.tensor(
+                 [max_tokens_across_dp] * self.dp_size, device="cpu", dtype=torch.int32
+             )
+@@ -1990,7 +2016,7 @@ class NPUModelRunner(GPUModelRunner):
+                 )
+ 
+                 if self.dynamic_eplb:
+-                    self.update_eplb_heat_collection_status(num_tokens_padded)
++                    self.update_eplb_heat_collection_status(num_tokens_padded, num_tokens_across_dp)
+ 
+                 pad_attn = cudagraph_mode == CUDAGraphMode.FULL
+ 
+@@ -2860,10 +2886,6 @@ class NPUModelRunner(GPUModelRunner):
+             _, num_tokens_across_dp, synced_cudagraph_mode = self._sync_metadata_across_dp(
+                 num_tokens=num_tokens_padded,
+                 cudagraph_mode=cudagraph_mode,
+-                allow_dp_padding=((cudagraph_mode != CUDAGraphMode.NONE)
+-                                  or enable_sp(self.vllm_config)
+-                                  or oproj_tp_enable()
+-                                  or embedding_tp_enable()),
+             )
+ 
+             # Extract DP padding if there is any
+@@ -2994,8 +3016,8 @@ class NPUModelRunner(GPUModelRunner):
+                 # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
+                 slot_mapping[num_tokens:num_tokens_padded].fill_(-1)
+                 blk_table_tensor[num_reqs:num_reqs_padded].fill_(0)
+-            if self.model_config.enable_return_routed_experts and kv_cache_gid == 0:
+-                if self.routed_experts_initialized:
++            if self.model_config.enable_return_routed_experts and self.routed_experts_initialized:
++                if kv_cache_gid == self.routed_experts_attn_gid:
+                     # snapshot slot_mapping into a private device
+                     # buffer so the next ``_prepare_inputs`` does not
+                     # overwrite it while D2H is still pending.
+@@ -3385,12 +3407,16 @@ class NPUModelRunner(GPUModelRunner):
+         num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
+         if num_tokens_across_dp is not None and num_tokens_padded != num_tokens:
+             # pad is needed if the pad of `num_tokens` is triggered inside CudagraphDispatcher
+-            num_tokens_across_dp[:] = num_tokens_padded
+-            num_scheduled_tokens = num_scheduled_tokens.repeat(num_reqs_padded)
++            if _cudagraph_mode == CUDAGraphMode.NONE:
++                # Keep eager dummy request replication without overwriting
++                # other DP ranks' synchronized token counts.
++                num_scheduled_tokens = num_scheduled_tokens.repeat(num_reqs_padded)
++            else:
++                # Requests introduced by graph padding have zero query length.
++                num_scheduled_tokens = np.pad(num_scheduled_tokens, (0, num_reqs_padded - num_reqs))
+         
+         if self.dynamic_eplb:
+-            self.update_eplb_heat_collection_status(num_tokens_padded)
+-        
++            self.update_eplb_heat_collection_status(num_tokens_padded, num_tokens_across_dp)
+         # vllm-ascend does not support ubatch now
+         ubatch_slices, ubatch_slices_padded = None, None
+         attn_metadata: PerLayerAttnMetadata | None = None
+@@ -3647,7 +3673,14 @@ class NPUModelRunner(GPUModelRunner):
+             self.eplb_updator.set_adaptor(self.eplb_adaptor)
+             self.eplb_updator.warm_up_eplb()
+ 
+-    def update_eplb_heat_collection_status(self, num_tokens_padded: int):
++    def update_eplb_heat_collection_status(
++        self, num_tokens_padded: int, num_tokens_across_dp: torch.Tensor | None = None
++    ):
++        # Stage-specific collection controls the EPLB iteration counter and
++        # therefore when ranks enter its collectives. Use the common CPU DP
++        # metadata even when eager computation keeps different local lengths.
++        if num_tokens_across_dp is not None and self.eplb_heat_collection_stage in {"prefill", "decode"}:
++            num_tokens_padded = int(num_tokens_across_dp.max().item())
+         if self.eplb_heat_collection_stage == "prefill":
+             # collect eplb heat for prefill requests.
+             self.eplb_heat_collection_status = num_tokens_padded > self.eplb_pd_thresholds
+@@ -3808,12 +3841,18 @@ class NPUModelRunner(GPUModelRunner):
+ 
+         self.debugger.step(**kwargs)
+ 
+-    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
++    def initialize_kv_cache(
++        self,
++        kv_cache_config: KVCacheConfig,
++        kv_cache_allocation_context: AbstractContextManager | None = None,
++    ) -> None:
+         """
+         Initialize KV cache based on `kv_cache_config`.
+         Args:
+             kv_cache_config: Configuration for the KV cache, including the KV
+             cache size of each layer
++            kv_cache_allocation_context: Sleep-mode pool used only for discardable
++            KV backing allocations.
+         """
+         kv_cache_config = deepcopy(kv_cache_config)
+         self.kv_cache_config = kv_cache_config
+@@ -3837,7 +3876,10 @@ class NPUModelRunner(GPUModelRunner):
+                 kv_cache_config,
+                 self.sparse_kv_offload_config,
+             )
+-        kv_caches = self.initialize_kv_cache_tensors(kv_cache_config)
++        kv_caches = self.initialize_kv_cache_tensors(
++            kv_cache_config,
++            kv_cache_allocation_context=kv_cache_allocation_context,
++        )
+         # TODO: refactor the logic of attention
+         if (
+             self.speculative_config
+@@ -3887,6 +3929,7 @@ class NPUModelRunner(GPUModelRunner):
+             if isinstance(module, AscendMoERunner):
+                 module._ascend_routed_experts_capturer = capturer
+                 module.routed_experts._ascend_routed_experts_capturer = capturer
++                module.routed_experts._ascend_routed_experts_layer_id = module.layer_id
+ 
+     def _align_memory(self, tensor: torch.Tensor, alignment: int) -> torch.Tensor:
+         data_ptr = tensor.data_ptr()
+@@ -3894,18 +3937,25 @@ class NPUModelRunner(GPUModelRunner):
+         offset = (aligned_addr - data_ptr) // tensor.element_size()
+         return tensor[int(offset) :]
+ 
+-    def initialize_kv_cache_tensors(self, kv_cache_config: KVCacheConfig) -> dict[str, torch.Tensor]:
++    def initialize_kv_cache_tensors(
++        self,
++        kv_cache_config: KVCacheConfig,
++        kv_cache_allocation_context: AbstractContextManager | None = None,
++    ) -> dict[str, torch.Tensor]:
+         """
+         Initialize the memory buffer for KV cache.
+ 
+         Args:
+             kv_cache_config: The KV cache config
++            kv_cache_allocation_context: Sleep-mode pool used only for discardable
++            KV backing allocations. Sharing, reshape, and bind stay outside.
+         Returns:
+             Dict[str, torch.Tensor]: A map between layer names to their
+             corresponding memory buffer for KV cache.
+         """
+-        # Initialize the memory buffer for KV cache
+-        kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
++        allocation_context = kv_cache_allocation_context or nullcontext()
++        with allocation_context:
++            kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
+         # Change the memory buffer to the desired shape
+         kv_caches = self._reshape_kv_cache_tensors(kv_cache_config, kv_cache_raw_tensors)
+ 
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index a63d273cb..acd83e918 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -70,6 +70,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
+ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+     get_host_device_memory_usage_ratio,
+ )
++from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+@@ -220,6 +221,7 @@ class NPUWorker(WorkerBase):
+                     return
+ 
+     def sleep(self, level: int = 1) -> None:
++        self.synchronize_device()
+         free_bytes_before_sleep = torch.npu.mem_get_info()[0]
+         # Save the buffers before level 2 sleep
+         if level == 2:
+@@ -229,8 +231,10 @@ class NPUWorker(WorkerBase):
+         cleanup_enabled = getattr(get_ascend_config(), "enable_sleep_mode_extra_cleanup", False)
+         if cleanup_enabled:
+             self.sleep_wakeup_manager.sleep()
++        self.synchronize_device()
+ 
+         allocator = CaMemAllocator.get_instance()
++        global_te.suspend()
+         allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
+         free_bytes_after_sleep, total = torch.npu.mem_get_info()
+         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
+@@ -253,6 +257,8 @@ class NPUWorker(WorkerBase):
+             )
+         allocator = CaMemAllocator.get_instance()
+         allocator.wake_up(tags=tags)
++        if tags is None or "kv_cache" in tags:
++            global_te.resume()
+ 
+         # Restore the buffers after level 2 sleep
+         if len(self._sleep_saved_buffers):
+@@ -262,12 +268,13 @@ class NPUWorker(WorkerBase):
+                     buffer.data.copy_(self._sleep_saved_buffers[name].data)
+             self._sleep_saved_buffers = {}
+ 
+-        if tags is None or "kv_cache" in tags:
+-            self.model_runner.post_kv_cache_wake_up()
+-
+         cleanup_enabled = getattr(get_ascend_config(), "enable_sleep_mode_extra_cleanup", False)
+         if cleanup_enabled:
+             self.sleep_wakeup_manager.wakeup(tags)
++        self.synchronize_device()
++
++    def synchronize_device(self) -> None:
++        torch.npu.synchronize()
+ 
+     def _check_weight_transfer_engine(self) -> None:
+         if self.weight_transfer_engine is None:
+@@ -1008,28 +1015,31 @@ class NPUWorker(WorkerBase):
+             from contextlib import nullcontext
+ 
+             context = nullcontext()  # type: ignore
+-        with context:
+-            self.model_runner.initialize_kv_cache(kv_cache_config)
+-
+-            # Restrict to mamba and full attn hybrid models (e.g. Qwen3.x).
+-            #
+-            # When eagle3 is enabled with num_speculative_tokens>1, mamba blocks may be reallocated to full blocks if
+-            # the target and draft models share the same kv cache tensor (e.g. unaligned full attn layers with
+-            # different num_kv_heads and head_size). In addition, for performance reasons, the current mtp/eagle path
+-            # does not update seq_lens_cpu with num_rejected_tokens for step>1, since it would require d2h sync. As a
+-            # result, seq_lens_cpu can become stale and some blocks will be unintentionally used.
+-            #
+-            # If an uncleared mamba block is later reused, the stale state combined with the incorrect seq_lens_cpu may
+-            # lead to NaNs and reduced acceptance rate.
+-            if (
+-                kv_cache_config.needs_kv_cache_zeroing
+-                and hasattr(self.model_runner, "_init_kv_zero_meta")
+-                and self.vllm_config is not None
+-                and self.vllm_config.speculative_config is not None
+-                and self.vllm_config.speculative_config.method == "eagle3"
+-                and self.vllm_config.speculative_config.num_speculative_tokens > 1
+-            ):
+-                self.model_runner._init_kv_zero_meta()
++        # Only backing KV allocations may be discarded across sleep/wake.
++        self.model_runner.initialize_kv_cache(
++            kv_cache_config,
++            kv_cache_allocation_context=context,
++        )
++
++        # Restrict to mamba and full attn hybrid models (e.g. Qwen3.x).
++        #
++        # When eagle3 is enabled with num_speculative_tokens>1, mamba blocks may be reallocated to full blocks if
++        # the target and draft models share the same kv cache tensor (e.g. unaligned full attn layers with
++        # different num_kv_heads and head_size). In addition, for performance reasons, the current mtp/eagle path
++        # does not update seq_lens_cpu with num_rejected_tokens for step>1, since it would require d2h sync. As a
++        # result, seq_lens_cpu can become stale and some blocks will be unintentionally used.
++        #
++        # If an uncleared mamba block is later reused, the stale state combined with the incorrect seq_lens_cpu may
++        # lead to NaNs and reduced acceptance rate.
++        if (
++            kv_cache_config.needs_kv_cache_zeroing
++            and hasattr(self.model_runner, "_init_kv_zero_meta")
++            and self.vllm_config is not None
++            and self.vllm_config.speculative_config is not None
++            and self.vllm_config.speculative_config.method == "eagle3"
++            and self.vllm_config.speculative_config.num_speculative_tokens > 1
++        ):
++            self.model_runner._init_kv_zero_meta()
+ 
+     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
+         # Check if profiling is enabled (RFC #6954 - align with upstream vLLM)
