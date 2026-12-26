@@ -3,6 +3,9 @@
 
 import importlib
 import inspect
+from typing import Any
+
+import torch
 
 from areal.utils import logging
 
@@ -67,6 +70,27 @@ def ensure_mindspeed_gdn_native_kkt() -> bool:
     owner._chunk_gated_delta_rule_fwd = forward
     logger.info("Activated AReaL AscendC KKT for MindSpeed GDN (dense and packed).")
     return True
+
+
+def wrap_gdn_mixed_precision(config: Any, model: torch.nn.Module) -> torch.nn.Module:
+    """Keep GDN's FP32 decay/norm parameters before DDP allocates its buffers.
+
+    Float16Module otherwise casts these HF FP32 weights to BF16, losing source
+    precision even at zero learning rate. Preserve their initial values too.
+    """
+    from megatron.core.ssm.gated_delta_net import GatedDeltaNet
+    from megatron.core.transformer.module import Float16Module
+
+    preserved = [
+        (param, param.detach().float())
+        for module in model.modules()
+        if isinstance(module, GatedDeltaNet)
+        for param in (module.A_log, module.out_norm.weight)
+    ]
+    wrapped = Float16Module(config, model)
+    for param, data in preserved:
+        param.data = data
+    return wrapped
 
 
 def has_mindspeed_gdn_model_classes(*gdn_classes: type) -> bool:
