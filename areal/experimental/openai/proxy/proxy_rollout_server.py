@@ -31,7 +31,11 @@ from areal.api.cli_args import NameResolveConfig
 from areal.experimental.openai.chat_template_patches import (
     apply_keep_all_reasoning_patches,
 )
-from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
+from areal.experimental.openai.client import (
+    ArealOpenAI,
+    ContextLengthExceededError,
+    TokenizerPool,
+)
 from areal.infra.processor_cache import ProcessorCacheRegistry
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.utils.http import validate_admin_api_key
@@ -105,6 +109,7 @@ def _warn_once(msg: str) -> None:
 # Engine and client (created via /create_engine and /call with method "initialize")
 _engine: InferenceEngine | None = None
 _openai_client: ArealOpenAI | None = None
+_tokenizer_pool: TokenizerPool | None = None
 _resume_streams: asyncio.Event | None = None
 _STREAM_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
@@ -310,7 +315,7 @@ async def alloc_ports(raw_request: Request):
 
 
 def _setup_openai_client():
-    global _session_timeout_seconds, _admin_api_key
+    global _session_timeout_seconds, _admin_api_key, _tokenizer_pool
     config = _engine.config
     tokenizer = load_hf_tokenizer(config.tokenizer_path)
     agent_cfg = config.agent
@@ -322,7 +327,13 @@ def _setup_openai_client():
         for patch_name in apply_keep_all_reasoning_patches(tokenizer):
             logger.info("Applied chat template patch: %s", patch_name)
     processor = load_hf_processor(config.tokenizer_path)
+    workers = int(os.environ.get("AREAL_PROXY_TOKENIZER_WORKERS", "1"))
+    if workers < 1:
+        raise ValueError("AREAL_PROXY_TOKENIZER_WORKERS must be positive")
+    if workers > 1:
+        _tokenizer_pool = TokenizerPool(tokenizer, workers)
     client = ArealOpenAI(
+        tokenizer_pool=_tokenizer_pool,
         engine=_engine,
         tokenizer=tokenizer,
         tool_call_parser=agent_cfg.tool_call_parser,
@@ -1250,8 +1261,11 @@ async def export_trajectories(
 
 
 def cleanup_engine():
-    """Clean up engine on shutdown."""
-    global _engine
+    """Clean up tokenizer workers and engine on shutdown."""
+    global _engine, _tokenizer_pool
+    if _tokenizer_pool is not None:
+        _tokenizer_pool.shutdown()
+        _tokenizer_pool = None
     if _engine is not None:
         try:
             _engine.destroy()

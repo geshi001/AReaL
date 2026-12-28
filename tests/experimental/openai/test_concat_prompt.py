@@ -3,15 +3,21 @@
 # applying chat_template to the full conversation messages.
 # Focus on tool calling scenarios: user request -> LLM tool_call -> tool result
 
+import asyncio
 import json
+import multiprocessing
+import os
 
 import pytest
 from openai.types.chat import ChatCompletionToolParam
 
+from tests.experimental.openai.vision_stubs import StubTokenizer
 from tests.utils import get_model_path
 
 from areal.api import ModelResponse
 from areal.experimental.openai.client import (
+    ArealOpenAI,
+    TokenizerPool,
     concat_prompt_token_ids_with_parent,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
@@ -732,3 +738,69 @@ class TestConcatPromptTokenIds:
                 parent=parent_interaction,
                 tokenizer=tokenizer,
             )
+
+
+class _ParallelTokenizer(StubTokenizer):
+    def __init__(self, barrier):
+        self.barrier = barrier
+        self.proxy_pid = os.getpid()
+
+    def apply_chat_template(self, messages, **kwargs):
+        assert os.getpid() != self.proxy_pid
+        if kwargs.pop("synchronize", False):
+            self.barrier.wait(timeout=60)
+        return super().apply_chat_template(messages, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_pool_parallel_apis_and_concat_prefix():
+    """Two processes must render concurrently without moving the interaction cache."""
+    from tests.experimental.openai.test_vision_export import _EchoEngine
+
+    barrier = multiprocessing.get_context("spawn").Barrier(3)
+    tokenizer = _ParallelTokenizer(barrier)
+    pool = TokenizerPool(tokenizer, workers=2)
+    engine = _EchoEngine(tokenizer)
+    client = ArealOpenAI(
+        engine=engine,
+        tokenizer=tokenizer,
+        tokenizer_pool=pool,
+        api_key="test",
+        chat_template_type="concat",
+    )
+    messages = [{"role": "user", "content": "first"}]
+    extra = {"chat_template_kwargs": {"synchronize": True}}
+    try:
+        chat, response, _ = await asyncio.gather(
+            client.chat.completions.create(
+                messages=messages, max_completion_tokens=8, extra_body=extra
+            ),
+            client.responses.create(
+                input="second", tools=[], max_output_tokens=8, extra_body=extra
+            ),
+            asyncio.to_thread(barrier.wait, 60),
+        )
+        for result, text in [(chat, "first"), (response, "second")]:
+            expected = apply_chat_template(
+                StubTokenizer(),
+                [{"role": "user", "content": text}],
+                add_generation_prompt=True,
+            )
+            assert (
+                client.get_interaction(result.id).model_response.input_tokens
+                == expected
+            )
+
+        parent = client.get_interaction(chat.id)
+        followup = [{"role": "user", "content": "next"}]
+        expected = concat_prompt_token_ids_with_parent(
+            followup, parent, StubTokenizer()
+        )
+        await client.chat.completions.create(
+            messages=messages + parent.output_message_list + followup,
+            max_completion_tokens=8,
+        )
+        assert engine.last_request.input_ids == expected
+    finally:
+        pool.shutdown()
+        await client.close()

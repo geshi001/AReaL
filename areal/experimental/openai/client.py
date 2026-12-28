@@ -3,10 +3,12 @@
 import asyncio
 import datetime
 import json
+import multiprocessing
 import os
 import re
 import uuid
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overload
@@ -670,6 +672,21 @@ def concat_prompt_token_ids_with_parent(
     """
     Concatenate prompt token IDs with parent interaction's tokens.
     """
+    all_message_list, parent_tokens = _concat_inputs(message_list, parent, tokenizer)
+    all_tokens = _tokenize_messages(
+        tokenizer, all_message_list, tools, extra_body, chat_template_kwargs
+    )
+    prompt_token_ids, _ = _splice_with_parent_tokens(
+        all_tokens, parent_tokens, tokenizer.eos_token_id
+    )
+    return prompt_token_ids
+
+
+def _concat_inputs(
+    message_list: list[dict],
+    parent: InteractionWithTokenLogpReward | None,
+    tokenizer: "PreTrainedTokenizerFast",
+) -> tuple[list[dict], list[int]]:
     parent_tokens: list[int] = []
     all_message_list: list[dict] = []
     eos_token_id = tokenizer.eos_token_id
@@ -702,10 +719,19 @@ def concat_prompt_token_ids_with_parent(
         parent_tokens += [eos_token_id]
 
     all_message_list += message_list
+    return all_message_list, parent_tokens
 
+
+def _tokenize_messages(
+    tokenizer: "PreTrainedTokenizerFast",
+    all_message_list: list[dict],
+    tools: Iterable[ChatCompletionToolParam] | None,
+    extra_body: Body,
+    chat_template_kwargs: Mapping[str, Any] | None,
+) -> list[int]:
     all_message_list = _postprocess_tool_call_arguments_for_template(all_message_list)
 
-    all_tokens = apply_chat_template(
+    return apply_chat_template(
         tokenizer,
         all_message_list,
         tools=tools,
@@ -717,10 +743,6 @@ def concat_prompt_token_ids_with_parent(
             else extra_body.get("chat_template_kwargs", {})
         ),
     )
-    prompt_token_ids, _ = _splice_with_parent_tokens(
-        all_tokens, parent_tokens, eos_token_id
-    )
-    return prompt_token_ids
 
 
 def _splice_with_parent_tokens(
@@ -734,6 +756,13 @@ def _splice_with_parent_tokens(
     own tokens begin.
     """
     parent_eos_num = parent_tokens.count(eos_token_id)
+    child_start = _child_start_index(all_tokens, eos_token_id, parent_eos_num)
+    return parent_tokens + all_tokens[child_start:], child_start
+
+
+def _child_start_index(
+    all_tokens: list[int], eos_token_id: int, parent_eos_num: int
+) -> int:
     if parent_eos_num > 0:
         child_tokens_truncate_idx = _find_kth(all_tokens, eos_token_id, parent_eos_num)
         if child_tokens_truncate_idx == -1 or child_tokens_truncate_idx + 1 >= len(
@@ -748,8 +777,63 @@ def _splice_with_parent_tokens(
     else:
         child_tokens_truncate_idx = -1
 
-    child_start = child_tokens_truncate_idx + 1
-    return parent_tokens + all_tokens[child_start:], child_start
+    return child_tokens_truncate_idx + 1
+
+
+_worker_tokenizer: "PreTrainedTokenizerFast"
+
+
+def _init_tokenizer(tokenizer: "PreTrainedTokenizerFast") -> None:
+    global _worker_tokenizer
+    _worker_tokenizer = tokenizer
+
+
+def _tokenize_in_worker(
+    messages: list[dict],
+    tools: list | None,
+    kwargs: dict[str, Any],
+    parent_eos_num: int,
+) -> list[int]:
+    tokens = _tokenize_messages(_worker_tokenizer, messages, tools, {}, kwargs)
+    start = _child_start_index(tokens, _worker_tokenizer.eos_token_id, parent_eos_num)
+    return tokens[start:] if start else tokens
+
+
+class TokenizerPool:
+    """Copy the configured tokenizer (including template patches) once per process."""
+
+    def __init__(self, tokenizer: "PreTrainedTokenizerFast", workers: int):
+        self._tokenizer = tokenizer
+        self._executor = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_tokenizer,
+            initargs=(tokenizer,),
+        )
+
+    async def encode(
+        self,
+        messages: list[dict],
+        tools: list | None,
+        kwargs: dict[str, Any],
+        parent: InteractionWithTokenLogpReward | None = None,
+    ) -> list[int]:
+        # Keep the parent tokens local and transfer only the rendered suffix back.
+        messages, prefix = _concat_inputs(messages, parent, self._tokenizer)
+        # submit() can synchronously spawn workers and serialize the tokenizer.
+        future = await asyncio.to_thread(
+            self._executor.submit,
+            _tokenize_in_worker,
+            messages,
+            tools,
+            kwargs,
+            prefix.count(self._tokenizer.eos_token_id),
+        )
+        suffix = await asyncio.wrap_future(future)
+        return prefix + suffix if prefix else suffix
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(cancel_futures=True)
 
 
 def concat_vision_prompt_with_parent(
@@ -1083,10 +1167,12 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
         has_images = len(image_data) > 0
 
+        pool = None if has_images else self._client.tokenizer_pool
         tokenizer_messages = messages_for_tokenizer if has_images else messages_list
-        tokenizer_messages = _postprocess_tool_call_arguments_for_template(
-            tokenizer_messages
-        )
+        if pool is None:
+            tokenizer_messages = _postprocess_tool_call_arguments_for_template(
+                tokenizer_messages
+            )
         vision_prompt: _VisionPrompt | None = None
         if has_images:
             _require_processor(self.processor)
@@ -1107,6 +1193,10 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                     image_data,
                 )
                 prompt_token_ids = vision_prompt.input_ids
+            elif pool is not None:
+                prompt_token_ids = await pool.encode(
+                    tokenizer_messages, tools_list, chat_template_kwargs
+                )
             else:
                 prompt_token_ids = apply_chat_template(
                     self.tokenizer,
@@ -1135,6 +1225,13 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                     chat_template_kwargs=chat_template_kwargs,
                 )
                 prompt_token_ids = vision_prompt.input_ids
+            elif pool is not None:
+                prompt_token_ids = await pool.encode(
+                    concat_messages,
+                    tools_list,
+                    chat_template_kwargs,
+                    interaction.parent if interaction is not None else None,
+                )
             else:
                 concat_tok_messages = _postprocess_tool_call_arguments_for_template(
                     concat_messages
@@ -1574,10 +1671,12 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
         has_images = len(image_data) > 0
 
+        pool = None if has_images else self._client.tokenizer_pool
         tokenizer_messages = messages_for_tokenizer if has_images else messages_list
-        tokenizer_messages = _postprocess_tool_call_arguments_for_template(
-            tokenizer_messages
-        )
+        if pool is None:
+            tokenizer_messages = _postprocess_tool_call_arguments_for_template(
+                tokenizer_messages
+            )
         vision_prompt: _VisionPrompt | None = None
         if has_images:
             _require_processor(self.processor)
@@ -1598,6 +1697,10 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                     image_data,
                 )
                 prompt_token_ids = vision_prompt.input_ids
+            elif pool is not None:
+                prompt_token_ids = await pool.encode(
+                    tokenizer_messages, tools_list, chat_template_kwargs
+                )
             else:
                 prompt_token_ids = apply_chat_template(
                     self.tokenizer,
@@ -1622,6 +1725,13 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                     chat_template_kwargs=chat_template_kwargs,
                 )
                 prompt_token_ids = vision_prompt.input_ids
+            elif pool is not None:
+                prompt_token_ids = await pool.encode(
+                    remaining,
+                    tools_list,
+                    chat_template_kwargs,
+                    interaction.parent,
+                )
             else:
                 prompt_token_ids = concat_prompt_token_ids_with_parent(
                     remaining,
@@ -1856,6 +1966,7 @@ class ArealOpenAI(AsyncOpenAI):
         lora_name: str = "",
         processor: Any | None = None,
         score_centering_top_k: int = 0,
+        tokenizer_pool: TokenizerPool | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -1866,6 +1977,7 @@ class ArealOpenAI(AsyncOpenAI):
         self.lora_name = lora_name
         self.processor = processor
         self.score_centering_top_k = score_centering_top_k
+        self.tokenizer_pool = tokenizer_pool
 
         # Use an ordered dict to maintain insertion order of completions/responses
         self._cache: InteractionCache = InteractionCache()
